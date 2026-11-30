@@ -190,7 +190,7 @@ func (s *stubFilerStore) InsertEntry(_ context.Context, entry *Entry) error {
 	if s.insertErr != nil {
 		return s.insertErr
 	}
-	s.entries[string(entry.FullPath)] = entry
+	s.entries[string(entry.FullPath)] = entry.ShallowClone()
 	return nil
 }
 
@@ -200,7 +200,7 @@ func (s *stubFilerStore) UpdateEntry(_ context.Context, entry *Entry) error {
 	if s.updateErr != nil {
 		return s.updateErr
 	}
-	s.entries[string(entry.FullPath)] = entry
+	s.entries[string(entry.FullPath)] = entry.ShallowClone()
 	return nil
 }
 
