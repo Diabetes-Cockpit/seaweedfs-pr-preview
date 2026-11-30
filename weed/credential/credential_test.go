@@ -2,6 +2,9 @@ package credential
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -66,14 +69,7 @@ func TestCredentialManagerCreation(t *testing.T) {
 		t.Skip("No credential stores registered - skipping store-specific tests")
 	}
 
-	// Test creating credential manager with available stores
-	availableStores := GetAvailableStores()
-	if len(availableStores) == 0 {
-		t.Skip("No stores available for testing")
-	}
-
-	// Test with the first available store
-	storeName := availableStores[0]
+	storeName := StoreTypeMemory
 	cm, err := NewCredentialManager(storeName, config, "test.")
 	if err != nil {
 		t.Fatalf("Failed to create credential manager with store %s: %v", storeName, err)
@@ -95,13 +91,8 @@ func TestCredentialInterface(t *testing.T) {
 		t.Skip("No credential stores registered - for full testing see test/ package")
 	}
 
-	// Test the interface with the first available store
-	availableStores := GetAvailableStores()
-	if len(availableStores) == 0 {
-		t.Skip("No stores available for testing")
-	}
-
-	testCredentialInterfaceWithStore(t, availableStores[0])
+	// The memory store works without a server; which store registers first depends on init order.
+	testCredentialInterfaceWithStore(t, StoreTypeMemory)
 }
 
 func testCredentialInterfaceWithStore(t *testing.T, storeName CredentialStoreTypeName) {
@@ -178,13 +169,7 @@ func TestCredentialManagerIntegration(t *testing.T) {
 		t.Skip("No credential stores registered - for full testing see test/ package")
 	}
 
-	// Test with the first available store
-	availableStores := GetAvailableStores()
-	if len(availableStores) == 0 {
-		t.Skip("No stores available for testing")
-	}
-
-	storeName := availableStores[0]
+	storeName := StoreTypeMemory
 	config := util.GetViper()
 	cm, err := NewCredentialManager(storeName, config, "test.")
 	if err != nil {
@@ -349,5 +334,20 @@ func TestGetAvailableStores(t *testing.T) {
 	}
 	if !memoryStoreFound {
 		t.Error("Memory store should always be available")
+	}
+}
+
+func TestS3ConfigFileThatDoesntParseKeepsKeyMaterialOutOfTheError(t *testing.T) {
+	const material = "fa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	path := filepath.Join(t.TempDir(), "iam.json")
+	if err := os.WriteFile(path, []byte(`{"kms": {"providers": {"local": {"type": "local", "keys": [{"key_id": "a", "key_material": `+material+`}]}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := (&CredentialManager{}).LoadS3ConfigFile(path)
+	if err == nil {
+		t.Fatal("a file that isn't JSON was accepted")
+	}
+	if strings.Contains(err.Error(), material[:4]) {
+		t.Fatalf("the error includes the key material: %v", err)
 	}
 }
