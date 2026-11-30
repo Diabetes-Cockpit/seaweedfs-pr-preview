@@ -5,7 +5,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -15,16 +18,115 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// LocalKMSProvider implements a local, in-memory KMS for development and testing
-// WARNING: This is NOT suitable for production use - keys are stored in memory
+// LocalKMSProvider's master keys are listed under "keys" or generated in memory. Generated
+// keys carry over a reload but are lost on restart, along with every data key they wrapped.
 type LocalKMSProvider struct {
-	mu                   sync.RWMutex
-	keys                 map[string]*LocalKey
-	defaultKeyID         string
+	mu           sync.RWMutex
+	keys         map[string]*LocalKey
+	defaultKeyID string
+	generated    *generatedKeys
+	// created names the generated keys p made itself, which it wraps under as a fresh
+	// instance would even with keys configured.
+	created              map[string]bool
+	inherited            bool
 	enableOnDemandCreate bool // Whether to create keys on-demand for missing key IDs
+	closed               bool
+}
+
+// generatedKeys holds the keys a provider generates. The instance a reload builds shares them
+// with the one it replaces, so a key either one generates, even while requests still use the
+// replaced one, is in both. They're cleared when the last instance using them closes.
+type generatedKeys struct {
+	mu           sync.RWMutex
+	keys         map[string]*LocalKey
+	defaultKeyID string
+	// configured counts, by key ID, the open instances sharing these keys that have a key
+	// configured with it. No key is generated with such an ID: the instance with the
+	// configured key would find that one instead, and fail to unwrap what the generated one
+	// wrapped. Aliases aren't counted, as a wrapped data key names its key by ID.
+	configured map[string]int
+	users      int
+}
+
+func newGeneratedKeys() *generatedKeys {
+	return &generatedKeys{keys: make(map[string]*LocalKey), configured: make(map[string]int), users: 1}
+}
+
+func (g *generatedKeys) get(name string) *LocalKey {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.keys[name]
+}
+
+func (g *generatedKeys) acquire() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.users++
+}
+
+// release drops an instance's use of g, along with the IDs of the keys it has configured.
+func (g *generatedKeys) release(configured []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, id := range configured {
+		if g.configured[id]--; g.configured[id] <= 0 {
+			delete(g.configured, id)
+		}
+	}
+	if g.users--; g.users > 0 {
+		return
+	}
+	for _, key := range g.keys {
+		kms.ClearSensitiveData(key.KeyMaterial)
+	}
+	g.keys = make(map[string]*LocalKey)
+	g.defaultKeyID = ""
+}
+
+// join adds the IDs of the keys an instance has configured, refusing one that a generated key
+// has. It also gives g a copy of own's default key when g has none, as a provider that had
+// only configured keys generated no default key.
+func (g *generatedKeys) join(configured []string, own *generatedKeys) error {
+	own.mu.RLock()
+	key := own.keys[own.defaultKeyID]
+	if key != nil {
+		key = key.clone()
+	}
+	own.mu.RUnlock()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, id := range configured {
+		if g.keys[id] != nil {
+			if key != nil {
+				kms.ClearSensitiveData(key.KeyMaterial)
+			}
+			// Unlike configuredKey's errors this one names the key: a key was generated with
+			// the ID, so it's one that requests use rather than misplaced key material.
+			return fmt.Errorf("key %s is configured, but the instance it replaces generated a key with that ID, which the configured key would hide along with every data key it wrapped", id)
+		}
+	}
+	for _, id := range configured {
+		g.configured[id]++
+	}
+	if key == nil {
+		return nil
+	}
+	if g.defaultKeyID != "" || g.keys[key.KeyID] != nil {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return nil
+	}
+	for _, name := range append([]string{key.KeyID}, key.Aliases...) {
+		if _, taken := g.keys[name]; !taken && g.configured[name] == 0 {
+			g.keys[name] = key
+		}
+	}
+	g.defaultKeyID = key.KeyID
+	return nil
 }
 
 // LocalKey represents a key stored in the local KMS
@@ -41,11 +143,73 @@ type LocalKey struct {
 	Metadata    map[string]string `json:"metadata"`
 }
 
-// LocalKMSConfig contains configuration for the local KMS provider
-type LocalKMSConfig struct {
-	DefaultKeyID         string               `json:"defaultKeyId"`
-	Keys                 map[string]*LocalKey `json:"keys"`
-	EnableOnDemandCreate bool                 `json:"enableOnDemandCreate"`
+func (k *LocalKey) clone() *LocalKey {
+	c := *k
+	c.KeyMaterial = append([]byte(nil), k.KeyMaterial...)
+	return &c
+}
+
+func (k *LocalKey) withoutMaterial() *LocalKey {
+	c := *k
+	c.KeyMaterial = nil
+	return &c
+}
+
+const localARNPrefix = "arn:aws:kms:local:000000000000:"
+
+func keyARN(keyID string) string {
+	return localARNPrefix + "key/" + keyID
+}
+
+func aliasName(alias string) string {
+	if strings.HasPrefix(alias, "alias/") {
+		return alias
+	}
+	return "alias/" + alias
+}
+
+// keyName returns the name a key or alias ARN is stored under, as AWS KMS accepts either form.
+func keyName(keyIdentifier string) string {
+	rest, ok := strings.CutPrefix(keyIdentifier, localARNPrefix)
+	if !ok {
+		return keyIdentifier
+	}
+	if keyID, ok := strings.CutPrefix(rest, "key/"); ok {
+		return keyID
+	}
+	if strings.HasPrefix(rest, "alias/") {
+		return rest
+	}
+	return keyIdentifier
+}
+
+func newLocalKey(keyID, description string, material []byte, origin kms.KeyOrigin, aliases []string) *LocalKey {
+	return &LocalKey{
+		KeyID:       keyID,
+		ARN:         keyARN(keyID),
+		Description: description,
+		KeyMaterial: material,
+		KeyUsage:    kms.KeyUsageEncryptDecrypt,
+		KeyState:    kms.KeyStateEnabled,
+		Origin:      origin,
+		CreatedAt:   time.Now(),
+		Aliases:     aliases,
+		Metadata:    make(map[string]string),
+	}
+}
+
+func randomKeyMaterial() ([]byte, error) {
+	material := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, material); err != nil {
+		return nil, fmt.Errorf("failed to generate key material: %w", err)
+	}
+	return material, nil
+}
+
+// util.Configuration has no getter for a list of tables, so the keys are read through Get,
+// which the manager's adapter and Viper both have.
+type configGetter interface {
+	Get(key string) interface{}
 }
 
 func init() {
@@ -57,6 +221,8 @@ func init() {
 func NewLocalKMSProvider(config util.Configuration) (kms.KMSProvider, error) {
 	provider := &LocalKMSProvider{
 		keys:                 make(map[string]*LocalKey),
+		generated:            newGeneratedKeys(),
+		created:              make(map[string]bool),
 		enableOnDemandCreate: true, // Default to true for development/testing convenience
 	}
 
@@ -67,13 +233,14 @@ func NewLocalKMSProvider(config util.Configuration) (kms.KMSProvider, error) {
 		}
 	}
 
-	// Create a default key if none exists
+	// Skipped when keys are configured, or a request naming no key would be wrapped by a
+	// key that's gone after a restart.
 	if len(provider.keys) == 0 {
 		defaultKey, err := provider.createDefaultKey()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create default key: %v", err)
 		}
-		provider.defaultKeyID = defaultKey.KeyID
+		provider.generated.defaultKeyID = defaultKey.KeyID
 		glog.V(1).Infof("Local KMS: Created default key %s", defaultKey.KeyID)
 	}
 
@@ -81,17 +248,269 @@ func NewLocalKMSProvider(config util.Configuration) (kms.KMSProvider, error) {
 }
 
 // loadConfig loads configuration from the provided config
-func (p *LocalKMSProvider) loadConfig(config util.Configuration) error {
+func (p *LocalKMSProvider) loadConfig(config util.Configuration) (err error) {
 	if config == nil {
 		return nil
 	}
+	// The provider is dropped on error, so clear the keys loaded before it.
+	defer func() {
+		if err != nil {
+			p.Close()
+		}
+	}()
 
 	p.enableOnDemandCreate = config.GetBool("enableOnDemandCreate")
 
-	// TODO: Load pre-existing keys from configuration if provided
-	// For now, rely on default key creation in constructor
+	getter, ok := config.(configGetter)
+	if !ok {
+		return fmt.Errorf("can't read keys from a %T configuration", config)
+	}
+	configured, err := p.loadKeys(getter.Get("keys"))
+	if err != nil {
+		return err
+	}
+	if configured > 0 && p.enableOnDemandCreate {
+		return fmt.Errorf("enableOnDemandCreate can't be combined with keys: a mistyped key ID would get a key that's lost on restart, with every object it encrypted")
+	}
 
-	glog.V(2).Infof("Local KMS: enableOnDemandCreate = %v", p.enableOnDemandCreate)
+	// The errors leave default_key_id out, like configuredKey's leave key_id out.
+	defaultKeyID, err := stringValue("default_key_id", getter.Get("default_key_id"))
+	if err != nil {
+		return err
+	}
+	if defaultKeyID != "" {
+		if configured == 0 {
+			return fmt.Errorf("default_key_id needs keys: without them requests get a generated key that's lost on restart")
+		}
+		if err := p.setDefaultKey(defaultKeyID); err != nil {
+			return err
+		}
+	}
+	if configured > 0 && p.defaultKeyID == "" && p.keys[s3_constants.SSEKMSDefaultKeyID] == nil {
+		glog.Warningf("Local KMS: keys are configured without default_key_id, so requests that name no key fail, including S3 writes to a bucket whose default encryption names no key")
+	}
+
+	glog.V(2).Infof("Local KMS: %d configured keys, enableOnDemandCreate = %v", configured, p.enableOnDemandCreate)
+	return nil
+}
+
+// setDefaultKey resolves default_key_id as a request's key is resolved, so it names a key the
+// way a bucket's default encryption would.
+func (p *LocalKMSProvider) setDefaultKey(defaultKeyID string) error {
+	key, err := p.findKey(defaultKeyID, false, (*LocalKey).withoutMaterial)
+	if err != nil {
+		return fmt.Errorf("default_key_id is not a configured key ID or alias, which takes its alias/ prefix here as in requests")
+	}
+	p.defaultKeyID = key.KeyID
+	return nil
+}
+
+// The keys are a list rather than a map keyed by ID because Viper lowercases map keys, which
+// would change the IDs read from TOML and orphan every data key wrapped under the original ones.
+func (p *LocalKMSProvider) loadKeys(raw interface{}) (int, error) {
+	var entries []map[string]interface{}
+	switch v := raw.(type) {
+	case nil:
+		return 0, nil
+	case []map[string]interface{}:
+		entries = v
+	case []interface{}:
+		for i, entry := range v {
+			fields, ok := entry.(map[string]interface{})
+			if !ok {
+				return 0, fmt.Errorf("keys[%d]: expected a table, got %T", i, entry)
+			}
+			entries = append(entries, fields)
+		}
+	default:
+		return 0, fmt.Errorf("keys: expected a list, got %T", raw)
+	}
+	if len(entries) == 0 {
+		return 0, fmt.Errorf("keys is empty")
+	}
+
+	for i, fields := range entries {
+		key, err := configuredKey(fields)
+		if err != nil {
+			return 0, fmt.Errorf("keys[%d]: %w", i, err)
+		}
+		if err := p.registerKey(key); err != nil {
+			return 0, fmt.Errorf("keys[%d]: %w", i, err)
+		}
+	}
+	return len(entries), nil
+}
+
+// The errors leave the key_id out, as the caller names the entry by its index: fields
+// swapped by mistake put the key material in key_id.
+func configuredKey(fields map[string]interface{}) (*LocalKey, error) {
+	keyID, err := stringField(fields, "key_id")
+	if err != nil {
+		return nil, err
+	}
+	if keyID == "" {
+		return nil, fmt.Errorf("key_id is required")
+	}
+	if keyID, err = keyIDName("key_id", keyID); err != nil {
+		return nil, err
+	}
+	aliases, err := stringList(fields["aliases"])
+	if err != nil {
+		return nil, fmt.Errorf("aliases: %w", err)
+	}
+	if aliases, err = aliasNames(aliases); err != nil {
+		return nil, err
+	}
+	description, err := stringField(fields, "description")
+	if err != nil {
+		return nil, err
+	}
+	material, err := stringField(fields, "key_material")
+	if err != nil {
+		return nil, err
+	}
+	keyMaterial, err := decodeKeyMaterial(material)
+	if err != nil {
+		return nil, err
+	}
+	return newLocalKey(keyID, description, keyMaterial, kms.KeyOriginExternal, aliases), nil
+}
+
+func aliasNames(aliases []string) ([]string, error) {
+	names := make([]string, len(aliases))
+	for i, alias := range aliases {
+		names[i] = aliasName(keyName(alias))
+		if err := checkName(fmt.Sprintf("aliases[%d]", i), strings.TrimPrefix(names[i], "alias/")); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
+}
+
+func keyIDName(field, keyID string) (string, error) {
+	keyID = keyName(keyID)
+	if err := checkName(field, keyID); err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(keyID, "alias/") {
+		return "", fmt.Errorf("%s is an alias, not a key ID", field)
+	}
+	return keyID, nil
+}
+
+// checkName refuses a blank name or one with spaces around it. A templating slip produces
+// these, and only a request carrying the same spaces would ever match them.
+func checkName(field, name string) error {
+	switch trimmed := strings.TrimSpace(name); {
+	case trimmed == "":
+		return fmt.Errorf("%s is empty", field)
+	case trimmed != name:
+		return fmt.Errorf("%s has spaces around it", field)
+	}
+	return nil
+}
+
+func stringField(fields map[string]interface{}, name string) (string, error) {
+	return stringValue(name, fields[name])
+}
+
+func stringValue(name string, value interface{}) (string, error) {
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	default:
+		return "", fmt.Errorf("%s must be a string, got %T", name, v)
+	}
+}
+
+// decodeKeyMaterial reads 64 hex characters or standard base64, which takes 44 for 32 bytes,
+// so the two can't be confused. Spaces around it, like a Secret file's trailing newline, are
+// dropped. Errors leave the material out.
+func decodeKeyMaterial(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, fmt.Errorf("key_material is required")
+	}
+	if len(s) == hex.EncodedLen(32) {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			kms.ClearSensitiveData(b)
+			return nil, fmt.Errorf("key_material of 64 characters must be hex")
+		}
+		return b, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		kms.ClearSensitiveData(b)
+		return nil, fmt.Errorf("key_material must be 64 hex characters or standard base64")
+	}
+	if len(b) != 32 {
+		kms.ClearSensitiveData(b)
+		return nil, fmt.Errorf("key_material must be 32 bytes, got %d", len(b))
+	}
+	return b, nil
+}
+
+func stringList(raw interface{}) ([]string, error) {
+	switch v := raw.(type) {
+	case nil:
+		return nil, nil
+	case []string:
+		return append([]string(nil), v...), nil
+	case []interface{}:
+		list := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected strings, got %T", item)
+			}
+			list = append(list, s)
+		}
+		return list, nil
+	default:
+		return nil, fmt.Errorf("expected a list, got %T", raw)
+	}
+}
+
+// registerKey refuses a name that's already taken by a key of either kind, or a key ID
+// configured on another instance sharing the generated keys, so a typo can't point an alias
+// at another key. A refused key has its material cleared.
+func (p *LocalKMSProvider) registerKey(key *LocalKey) error {
+	names := append([]string{key.KeyID}, key.Aliases...)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return errProviderClosed
+	}
+	p.generated.mu.Lock()
+	defer p.generated.mu.Unlock()
+	seen := make(map[string]bool, len(names))
+	for i, name := range names {
+		if p.generated.configured[name] > 0 || p.generated.keys[name] != nil || p.keys[name] != nil || seen[name] {
+			kms.ClearSensitiveData(key.KeyMaterial)
+			if i == 0 {
+				return fmt.Errorf("key_id is already taken")
+			}
+			return fmt.Errorf("aliases[%d] is already taken", i-1)
+		}
+		seen[name] = true
+	}
+	for _, name := range names {
+		if key.Origin == kms.KeyOriginLocal {
+			p.generated.keys[name] = key
+			p.created[name] = true
+			continue
+		}
+		p.keys[name] = key
+	}
+	if key.Origin != kms.KeyOriginLocal {
+		p.generated.configured[key.KeyID]++
+	}
 	return nil
 }
 
@@ -101,33 +520,15 @@ func (p *LocalKMSProvider) createDefaultKey() (*LocalKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate key ID: %w", err)
 	}
-	keyMaterial := make([]byte, 32) // 256-bit key
-	if _, err := io.ReadFull(rand.Reader, keyMaterial); err != nil {
-		return nil, fmt.Errorf("failed to generate key material: %w", err)
+	keyMaterial, err := randomKeyMaterial()
+	if err != nil {
+		return nil, err
 	}
 
-	key := &LocalKey{
-		KeyID:       keyID,
-		ARN:         fmt.Sprintf("arn:aws:kms:local:000000000000:key/%s", keyID),
-		Description: "Default local KMS key for SeaweedFS",
-		KeyMaterial: keyMaterial,
-		KeyUsage:    kms.KeyUsageEncryptDecrypt,
-		KeyState:    kms.KeyStateEnabled,
-		Origin:      kms.KeyOriginLocal,
-		CreatedAt:   time.Now(),
-		Aliases:     []string{"alias/seaweedfs-default"},
-		Metadata:    make(map[string]string),
+	key := newLocalKey(keyID, "Default local KMS key for SeaweedFS", keyMaterial, kms.KeyOriginLocal, []string{"alias/seaweedfs-default"})
+	if err := p.registerKey(key); err != nil {
+		return nil, err
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.keys[keyID] = key
-
-	// Also register aliases
-	for _, alias := range key.Aliases {
-		p.keys[alias] = key
-	}
-
 	return key, nil
 }
 
@@ -140,12 +541,12 @@ func (p *LocalKMSProvider) GenerateDataKey(ctx context.Context, req *kms.Generat
 			KeyID:   req.KeyID,
 		}
 	}
-
 	// Resolve the key
-	key, err := p.getKey(req.KeyID)
+	key, err := p.getOrCreateKey(req.KeyID)
 	if err != nil {
 		return nil, err
 	}
+	defer kms.ClearSensitiveData(key.KeyMaterial)
 
 	if key.KeyState != kms.KeyStateEnabled {
 		return nil, &kms.KMSError{
@@ -155,9 +556,8 @@ func (p *LocalKMSProvider) GenerateDataKey(ctx context.Context, req *kms.Generat
 		}
 	}
 
-	// Generate a random 256-bit data key
-	dataKey := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, dataKey); err != nil {
+	dataKey, err := randomKeyMaterial()
+	if err != nil {
 		return nil, &kms.KMSError{
 			Code:    kms.ErrCodeKMSInternalFailure,
 			Message: "Failed to generate data key",
@@ -204,10 +604,11 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 	}
 
 	// Get the master key
-	key, err := p.getKey(metadata.KeyID)
+	key, err := p.findKey(metadata.KeyID, true, (*LocalKey).clone)
 	if err != nil {
 		return nil, err
 	}
+	defer kms.ClearSensitiveData(key.KeyMaterial)
 
 	if key.KeyState != kms.KeyStateEnabled {
 		return nil, &kms.KMSError{
@@ -235,7 +636,7 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 
 // DescribeKey implements the KMSProvider interface
 func (p *LocalKMSProvider) DescribeKey(ctx context.Context, req *kms.DescribeKeyRequest) (*kms.DescribeKeyResponse, error) {
-	key, err := p.getKey(req.KeyID)
+	key, err := p.findKey(req.KeyID, false, (*LocalKey).withoutMaterial)
 	if err != nil {
 		return nil, err
 	}
@@ -252,58 +653,160 @@ func (p *LocalKMSProvider) DescribeKey(ctx context.Context, req *kms.DescribeKey
 
 // GetKeyID implements the KMSProvider interface
 func (p *LocalKMSProvider) GetKeyID(ctx context.Context, keyIdentifier string) (string, error) {
-	key, err := p.getKey(keyIdentifier)
+	key, err := p.findKey(keyIdentifier, false, (*LocalKey).withoutMaterial)
 	if err != nil {
 		return "", err
 	}
 	return key.KeyID, nil
 }
 
-// Close implements the KMSProvider interface
+// Close implements the KMSProvider interface. It's idempotent, as a second Close would release
+// the generated keys another instance still uses.
 func (p *LocalKMSProvider) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		return nil
+	}
+	ids := p.configuredIDs()
 	// Clear all key material from memory
 	for _, key := range p.keys {
 		kms.ClearSensitiveData(key.KeyMaterial)
 	}
 	p.keys = make(map[string]*LocalKey)
+	p.generated.release(ids)
+	p.closed = true
 	return nil
 }
 
-// getKey retrieves a key by ID or alias, creating it on-demand if it doesn't exist
+// configuredIDs returns the IDs of the keys p has configured, sorted so the error for an ID it
+// can't take is the same on every load. The caller holds p.mu.
+func (p *LocalKMSProvider) configuredIDs() []string {
+	ids := make([]string, 0, len(p.keys))
+	for name, key := range p.keys {
+		if name == key.KeyID {
+			ids = append(ids, name)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// InheritKeys has p share the keys previous generated, so the data keys they wrapped stay
+// readable after a reload. Without configured keys p also takes previous's default key. p
+// shares the keys of one instance only, as sharing another's would drop the first one's.
+func (p *LocalKMSProvider) InheritKeys(previous kms.KMSProvider) error {
+	old, ok := previous.(*LocalKMSProvider)
+	if !ok || old == p {
+		return nil
+	}
+
+	old.mu.RLock()
+	shared, open := old.generated, !old.closed
+	if open {
+		shared.acquire()
+	}
+	old.mu.RUnlock()
+	if !open {
+		return nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	own := p.generated
+	if p.closed || own == shared {
+		shared.release(nil)
+		return nil
+	}
+	if p.inherited {
+		shared.release(nil)
+		return fmt.Errorf("the local KMS provider already shares the keys of the instance it replaced")
+	}
+	ids := p.configuredIDs()
+	if err := shared.join(ids, own); err != nil {
+		shared.release(nil)
+		return err
+	}
+	own.release(ids)
+	p.generated, p.inherited = shared, true
+	return nil
+}
+
+// defaultKey is the configured default key when keys are configured, even if that's none, or
+// else the generated one. The caller holds p.mu.
+func (p *LocalKMSProvider) defaultKey() *LocalKey {
+	if len(p.keys) > 0 {
+		return p.keys[p.defaultKeyID]
+	}
+	p.generated.mu.RLock()
+	defer p.generated.mu.RUnlock()
+	return p.generated.keys[p.generated.defaultKeyID]
+}
+
+var errProviderClosed = &kms.KMSError{
+	Code:    kms.ErrCodeKeyUnavailable,
+	Message: "Local KMS provider is closed",
+}
+
+// getKey retrieves a key by ID, alias or ARN. It returns a copy whose material the caller
+// clears: a reload closes the provider while requests may still be using it, and Close
+// zeroing a shared key would have one of them wrap its data key under 32 zero bytes.
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
+	return p.findKey(keyIdentifier, false, (*LocalKey).clone)
+}
+
+// getOrCreateKey is getKey that creates a missing key on demand if enabled. Only new data
+// keys create keys, as no other request can succeed with a key that didn't exist before it.
+func (p *LocalKMSProvider) getOrCreateKey(keyIdentifier string) (*LocalKey, error) {
+	key, err := p.getKey(keyIdentifier)
+	name := keyName(keyIdentifier)
+	var kmsErr *kms.KMSError
+	if !errors.As(err, &kmsErr) || kmsErr.Code != kms.ErrCodeNotFoundException ||
+		!p.enableOnDemandCreate || !p.isReasonableKeyIdentifier(name) {
+		return key, err
+	}
+
+	glog.V(1).Infof("Creating on-demand local KMS key: %s", name)
+	key, err = p.createOnDemandKey(name)
+	if errors.As(err, &kmsErr) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, &kms.KMSError{
+			Code:    kms.ErrCodeKMSInternalFailure,
+			Message: fmt.Sprintf("Failed to create on-demand key %s: %v", name, err),
+			KeyID:   name,
+		}
+	}
+	return key, nil
+}
+
+// findKey resolves keyIdentifier to a copy of its key. With keys configured, only unwrapping
+// uses the generated keys p didn't make, which a reload shares with the instance it replaced:
+// a fresh instance wouldn't have them, and a data key wrapped under one is lost on restart.
+func (p *LocalKMSProvider) findKey(keyIdentifier string, unwrap bool, copyKey func(*LocalKey) *LocalKey) (*LocalKey, error) {
+	name := keyName(keyIdentifier)
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 
-	// Try direct lookup first
-	if key, exists := p.keys[keyIdentifier]; exists {
-		p.mu.RUnlock()
-		return key, nil
+	if p.closed {
+		return nil, errProviderClosed
 	}
 
-	// Try with default key if no identifier provided
-	if keyIdentifier == "" && p.defaultKeyID != "" {
-		if key, exists := p.keys[p.defaultKeyID]; exists {
-			p.mu.RUnlock()
-			return key, nil
-		}
+	// The generated keys stay intact while p.mu is held, as p uses them until it closes.
+	key := p.keys[name]
+	if key == nil && (len(p.keys) == 0 || unwrap || p.created[name]) {
+		key = p.generated.get(name)
 	}
-
-	p.mu.RUnlock()
-
-	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
-	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
-		glog.V(1).Infof("Creating on-demand local KMS key: %s", keyIdentifier)
-		key, err := p.CreateKeyWithID(keyIdentifier, fmt.Sprintf("Auto-created local KMS key: %s", keyIdentifier))
-		if err != nil {
-			return nil, &kms.KMSError{
-				Code:    kms.ErrCodeKMSInternalFailure,
-				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", keyIdentifier, err),
-				KeyID:   keyIdentifier,
-			}
-		}
-		return key, nil
+	// A request naming no key gets the default key, and so does S3's default alias when no
+	// key lists it. An ARN with an empty key ID also names "", but it names no key.
+	if key == nil && (keyIdentifier == "" || name == s3_constants.SSEKMSDefaultKeyID) {
+		key = p.defaultKey()
+	}
+	if key != nil {
+		return copyKey(key), nil
 	}
 
 	return nil, &kms.KMSError{
@@ -466,66 +969,93 @@ func (p *LocalKMSProvider) CreateKey(description string, aliases []string) (*Loc
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate key ID: %w", err)
 	}
-	keyMaterial := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, keyMaterial); err != nil {
+	names, err := aliasNames(aliases)
+	if err != nil {
+		return nil, err
+	}
+	keyMaterial, err := randomKeyMaterial()
+	if err != nil {
 		return nil, err
 	}
 
-	key := &LocalKey{
-		KeyID:       keyID,
-		ARN:         fmt.Sprintf("arn:aws:kms:local:000000000000:key/%s", keyID),
-		Description: description,
-		KeyMaterial: keyMaterial,
-		KeyUsage:    kms.KeyUsageEncryptDecrypt,
-		KeyState:    kms.KeyStateEnabled,
-		Origin:      kms.KeyOriginLocal,
-		CreatedAt:   time.Now(),
-		Aliases:     aliases,
-		Metadata:    make(map[string]string),
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.keys[keyID] = key
-	for _, alias := range aliases {
-		// Ensure alias has proper format
-		if !strings.HasPrefix(alias, "alias/") {
-			alias = "alias/" + alias
-		}
-		p.keys[alias] = key
-	}
-
-	return key, nil
+	return p.addKey(newLocalKey(keyID, description, keyMaterial, kms.KeyOriginLocal, names))
 }
 
-// CreateKeyWithID creates a key with a specific keyID (for testing only)
+// CreateKeyWithID creates a key with a specific keyID, refusing one that's already taken.
+// Like getKey, it returns a copy.
 func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey, error) {
-	keyMaterial := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, keyMaterial); err != nil {
-		return nil, fmt.Errorf("failed to generate key material: %w", err)
+	keyID, err := keyIDName("keyID", keyID)
+	if err != nil {
+		return nil, err
 	}
-
-	key := &LocalKey{
-		KeyID:       keyID,
-		ARN:         fmt.Sprintf("arn:aws:kms:local:000000000000:key/%s", keyID),
-		Description: description,
-		KeyMaterial: keyMaterial,
-		KeyUsage:    kms.KeyUsageEncryptDecrypt,
-		KeyState:    kms.KeyStateEnabled,
-		Origin:      kms.KeyOriginLocal,
-		CreatedAt:   time.Now(),
-		Aliases:     []string{}, // No aliases by default
-		Metadata:    make(map[string]string),
+	keyMaterial, err := randomKeyMaterial()
+	if err != nil {
+		return nil, err
 	}
+	return p.addKey(newLocalKey(keyID, description, keyMaterial, kms.KeyOriginLocal, []string{}))
+}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *LocalKMSProvider) addKey(key *LocalKey) (*LocalKey, error) {
+	created := key.clone()
+	if err := p.registerKey(key); err != nil {
+		kms.ClearSensitiveData(created.KeyMaterial)
+		return nil, err
+	}
+	return created, nil
+}
 
-	// Register key with the exact keyID provided
-	p.keys[keyID] = key
+// createOnDemandKey creates a key for a name no key has yet. An alias gets a key with a
+// generated ID, as it would in AWS, rather than one whose ID is the alias.
+func (p *LocalKMSProvider) createOnDemandKey(name string) (*LocalKey, error) {
+	keyID, aliases := name, []string{}
+	if strings.HasPrefix(name, "alias/") {
+		var err error
+		if keyID, err = generateKeyID(); err != nil {
+			return nil, err
+		}
+		aliases = []string{name}
+	}
+	keyMaterial, err := randomKeyMaterial()
+	if err != nil {
+		return nil, err
+	}
+	return p.storeKey(name, newLocalKey(keyID, fmt.Sprintf("Auto-created local KMS key: %s", name), keyMaterial, kms.KeyOriginLocal, aliases))
+}
 
-	return key, nil
+// storeKey returns the key already stored under name rather than replacing it, as two
+// on-demand requests for a new name can race and the first may have wrapped a data key
+// already. It refuses a key ID another instance sharing the keys has configured. It returns a
+// copy.
+func (p *LocalKMSProvider) storeKey(name string, key *LocalKey) (*LocalKey, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if p.closed {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return nil, errProviderClosed
+	}
+	p.generated.mu.Lock()
+	defer p.generated.mu.Unlock()
+	existing := p.keys[name]
+	if existing == nil {
+		existing = p.generated.keys[name]
+	}
+	if existing != nil {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return existing.clone(), nil
+	}
+	if p.generated.configured[key.KeyID] > 0 {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return nil, &kms.KMSError{
+			Code:    kms.ErrCodeKeyUnavailable,
+			Message: fmt.Sprintf("Key %s is configured on another instance of this provider during a reload", name),
+			KeyID:   name,
+		}
+	}
+	for _, n := range append([]string{key.KeyID}, key.Aliases...) {
+		p.generated.keys[n] = key
+	}
+	return key.clone(), nil
 }
 
 // marshalEncryptionContextDeterministic creates a deterministic byte representation of encryption context
