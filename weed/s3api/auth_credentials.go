@@ -738,8 +738,24 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromBytes(content []b
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
+	s3ApiConfiguration, err := parseS3ApiConfiguration(content, fromStaticFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
+		return nil, err
+	}
+	return s3ApiConfiguration, nil
+}
+
+func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
 	s3ApiConfiguration := &iam_pb.S3ApiConfiguration{}
 	if err := filer.ParseS3ConfigurationFromBytes(normalizeAdvancedIAMPolicies(content), s3ApiConfiguration); err != nil {
+		// The error only gives a position, and normalizing can rewrite the file onto one line, so
+		// the position is taken from a copy that parses the same and keeps the file's layout.
+		if located := filer.ParseS3ConfigurationFromBytes(normalizedPoliciesInPlace(content), &iam_pb.S3ApiConfiguration{}); located != nil {
+			err = located
+		}
 		glog.Warningf("unmarshal error: %v", err)
 		return nil, fmt.Errorf("unmarshal error: %w", err)
 	}
@@ -754,10 +770,6 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []b
 	}
 
 	if err := filer.CheckDuplicateAccessKey(s3ApiConfiguration); err != nil {
-		return nil, err
-	}
-
-	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
 		return nil, err
 	}
 	return s3ApiConfiguration, nil
