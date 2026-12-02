@@ -17,6 +17,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -144,11 +145,35 @@ func (p *LocalKMSProvider) loadConfig(config util.Configuration) (err error) {
 		return fmt.Errorf("enableOnDemandCreate can't be combined with keys: a mistyped key ID would get a key that's lost on restart, with every object it encrypted")
 	}
 
-	if configured > 0 {
-		glog.Warningf("Local KMS: keys are configured, so requests that name no key fail, including S3 writes to a bucket whose default encryption names no key")
+	// The errors leave default_key_id out, like configuredKey's leave key_id out.
+	defaultKeyID, err := stringValue("default_key_id", getter.Get("default_key_id"))
+	if err != nil {
+		return err
+	}
+	if defaultKeyID != "" {
+		if configured == 0 {
+			return fmt.Errorf("default_key_id needs keys: without them requests get a generated key that's lost on restart")
+		}
+		if err := p.setDefaultKey(defaultKeyID); err != nil {
+			return err
+		}
+	}
+	if configured > 0 && p.defaultKeyID == "" && p.keys[s3_constants.SSEKMSDefaultKeyID] == nil {
+		glog.Warningf("Local KMS: keys are configured without default_key_id, so requests that name no key fail, including S3 writes to a bucket whose default encryption names no key")
 	}
 
 	glog.V(2).Infof("Local KMS: %d configured keys, enableOnDemandCreate = %v", configured, p.enableOnDemandCreate)
+	return nil
+}
+
+// setDefaultKey resolves default_key_id as a request's key is resolved, so it names a key the
+// way a bucket's default encryption would.
+func (p *LocalKMSProvider) setDefaultKey(defaultKeyID string) error {
+	key, err := p.findKey(defaultKeyID)
+	if err != nil {
+		return fmt.Errorf("default_key_id is not a configured key ID or alias, which takes its alias/ prefix here as in requests")
+	}
+	p.defaultKeyID = key.KeyID
 	return nil
 }
 
@@ -505,23 +530,10 @@ func (p *LocalKMSProvider) Close() error {
 
 // getKey retrieves a key by ID or alias, creating it on-demand if it doesn't exist
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
-	p.mu.RLock()
-
-	// Try direct lookup first
-	if key, exists := p.keys[keyIdentifier]; exists {
-		p.mu.RUnlock()
+	key, err := p.findKey(keyIdentifier)
+	if err == nil {
 		return key, nil
 	}
-
-	// Try with default key if no identifier provided
-	if keyIdentifier == "" && p.defaultKeyID != "" {
-		if key, exists := p.keys[p.defaultKeyID]; exists {
-			p.mu.RUnlock()
-			return key, nil
-		}
-	}
-
-	p.mu.RUnlock()
 
 	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
 	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
@@ -534,6 +546,24 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 				KeyID:   keyIdentifier,
 			}
 		}
+		return key, nil
+	}
+
+	return nil, err
+}
+
+// findKey resolves keyIdentifier to its key.
+func (p *LocalKMSProvider) findKey(keyIdentifier string) (*LocalKey, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	key := p.keys[keyIdentifier]
+	// A request naming no key gets the default key, and so does S3's default alias when no
+	// key lists it.
+	if key == nil && (keyIdentifier == "" || keyIdentifier == s3_constants.SSEKMSDefaultKeyID) {
+		key = p.keys[p.defaultKeyID]
+	}
+	if key != nil {
 		return key, nil
 	}
 
