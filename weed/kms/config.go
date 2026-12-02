@@ -23,6 +23,18 @@ type KMSManager struct {
 	defaultKMS string                 // default KMS provider name, the one S3 uses
 }
 
+// keyInheritor is a provider that holds keys only in memory. The instance a reload builds
+// shares them with the one it replaces, so the data keys either one wraps stay readable.
+type keyInheritor interface {
+	InheritKeys(previous KMSProvider) error
+}
+
+// unwrapper is a provider that wraps another, like CachedKMSProvider. A wrapper that doesn't
+// implement it keeps the provider it wraps from inheriting keys.
+type unwrapper interface {
+	Unwrap() KMSProvider
+}
+
 // KMSConfig represents a complete KMS provider configuration
 type KMSConfig struct {
 	Provider     string                 `json:"provider"`       // Provider type (aws, azure, gcp, local)
@@ -357,8 +369,15 @@ func (km *KMSManager) AddKMSProvider(name string, config *KMSConfig) error {
 		return fmt.Errorf("failed to create KMS provider %s: %w", name, err)
 	}
 
-	km.mu.Lock()
+	km.mu.RLock()
 	existingProvider, exists := km.providers[name]
+	km.mu.RUnlock()
+	if err := inheritKeys(provider, existingProvider); err != nil {
+		provider.Close()
+		return fmt.Errorf("failed to create KMS provider %s: %w", name, err)
+	}
+
+	km.mu.Lock()
 	km.providers[name] = provider
 	km.mu.Unlock()
 
@@ -402,6 +421,11 @@ func (km *KMSManager) load(s *kmsSettings) error {
 			return nil, err
 		}
 		provider, err := newManagedProvider(config)
+		if err == nil {
+			if err = inheritKeys(provider, current[name]); err != nil {
+				provider.Close()
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KMS provider %s: %w", name, err)
 		}
@@ -466,6 +490,26 @@ func (km *KMSManager) load(s *kmsSettings) error {
 		}
 	}
 	return nil
+}
+
+func inheritKeys(provider, previous KMSProvider) error {
+	if previous == nil {
+		return nil
+	}
+	if inheritor, ok := unwrapProvider(provider).(keyInheritor); ok {
+		return inheritor.InheritKeys(unwrapProvider(previous))
+	}
+	return nil
+}
+
+func unwrapProvider(provider KMSProvider) KMSProvider {
+	for {
+		w, ok := provider.(unwrapper)
+		if !ok {
+			return provider
+		}
+		provider = w.Unwrap()
+	}
 }
 
 // SetDefaultKMSProvider sets the default KMS provider

@@ -178,6 +178,11 @@ func (c *CachedKMSProvider) evictIfFullLocked() {
 	}
 }
 
+// Unwrap returns the wrapped provider.
+func (c *CachedKMSProvider) Unwrap() KMSProvider {
+	return c.KMSProvider
+}
+
 // Close clears cached key material and closes the wrapped provider.
 func (c *CachedKMSProvider) Close() error {
 	c.mu.Lock()

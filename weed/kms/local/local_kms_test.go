@@ -243,7 +243,7 @@ key_material = "` + keyA + `"
 func TestLookupsCreateNoKeys(t *testing.T) {
 	lost := wrap(t, newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)), "lost-key")
 	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
-	before := len(p.keys)
+	before := len(p.generated.keys)
 
 	ctx := context.Background()
 	_, decryptErr := p.Decrypt(ctx, &kms.DecryptRequest{CiphertextBlob: lost.CiphertextBlob, EncryptionContext: testContext})
@@ -254,7 +254,7 @@ func TestLookupsCreateNoKeys(t *testing.T) {
 			t.Errorf("%s of an unknown key = %v, want NotFoundException", name, err)
 		}
 	}
-	if n := len(p.keys); n != before {
+	if n := len(p.generated.keys); n != before {
 		t.Errorf("lookups of unknown keys added %d keys", n-before)
 	}
 }
@@ -372,7 +372,7 @@ func TestInvalidKeyConfig(t *testing.T) {
 }
 
 func TestFailedLoadClearsLoadedKeys(t *testing.T) {
-	p := &LocalKMSProvider{keys: make(map[string]*LocalKey)}
+	p := &LocalKMSProvider{keys: make(map[string]*LocalKey), generated: newGeneratedKeys(), created: make(map[string]bool)}
 	if err := p.loadConfig(jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "b", "key_material": "typo"}]}`)); err == nil {
 		t.Fatal("config accepted")
 	}
@@ -436,7 +436,7 @@ func TestClosedProviderCreatesNoKeys(t *testing.T) {
 	if _, err := onDemand.CreateKeyWithID("on-demand", "test"); !errors.Is(err, errProviderClosed) {
 		t.Errorf("CreateKeyWithID after Close = %v, want the provider closed error", err)
 	}
-	if n := len(onDemand.keys); n != 0 {
+	if n := len(onDemand.keys) + len(onDemand.generated.keys); n != 0 {
 		t.Errorf("closed provider holds %d keys", n)
 	}
 }
@@ -491,6 +491,259 @@ func TestDataKeysWrappedDuringCloseStayReadable(t *testing.T) {
 		if got := unwrap(t, reloaded, resp); !bytes.Equal(got, resp.Plaintext) {
 			t.Fatal("a data key wrapped while the provider closed doesn't unwrap after a reload")
 		}
+	}
+}
+
+// TestGeneratedKeysSurviveAReload checks that the keys generated in memory carry over to the
+// instance every reload builds, which the chart's reloader also sends when it starts, whether
+// the configuration is unchanged, changes a cache setting or adds a keys list.
+func TestGeneratedKeysSurviveAReload(t *testing.T) {
+	for _, fields := range []string{`"type": "local"`, `"type": "local", "enableOnDemandCreate": true`} {
+		t.Run(fields, func(t *testing.T) {
+			defer kms.LoadKMSFromConfig(nil)
+			load := func(fields string) kms.KMSProvider {
+				t.Helper()
+				cfg := jsonConfig(t, `{"providers": {"local-reload-test": {`+fields+`}}}`)
+				if err := kms.LoadKMSFromConfig(map[string]interface{}(cfg)); err != nil {
+					t.Fatal(err)
+				}
+				return kms.GetGlobalKMS()
+			}
+
+			first := load(fields)
+			wrapped := []*kms.GenerateDataKeyResponse{wrap(t, first, ""), wrap(t, first, "alias/aws/s3")}
+			if strings.Contains(fields, "enableOnDemandCreate") {
+				wrapped = append(wrapped, wrap(t, first, "bucket-key"), wrap(t, first, "alias/bucket-alias"))
+			}
+
+			previous := first
+			for _, reload := range []string{
+				fields,
+				fields + `, "cache_ttl": "30m"`,
+				`"type": "local", "keys": [{"key_id": "a", "key_material": "KEY_A"}], "default_key_id": "a"`,
+			} {
+				reloaded := load(reload)
+				if reloaded == previous {
+					t.Fatalf("a reload to {%s} kept the previous instance", reload)
+				}
+				// The manager closes it after a grace period, which the keys have to outlive.
+				previous.Close()
+				previous = reloaded
+				for _, resp := range wrapped {
+					if got := unwrap(t, reloaded, resp); !bytes.Equal(got, resp.Plaintext) {
+						t.Fatalf("a data key wrapped under %s doesn't unwrap after a reload to {%s}", resp.KeyID, reload)
+					}
+				}
+				want := wrapped[0].KeyID
+				if strings.Contains(reload, "default_key_id") {
+					want = "a"
+				}
+				if got := wrap(t, reloaded, "").KeyID; got != want {
+					t.Fatalf("after a reload to {%s} a request naming no key gets %s, want %s", reload, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReloadConfiguringAGeneratedKeysNameFailsThatProvider(t *testing.T) {
+	defer kms.LoadKMSFromConfig(nil)
+	load := func(global, other string) error {
+		cfg := jsonConfig(t, `{"default_provider": "collide-global", "providers": {
+			"collide-global": {"type": "local", `+global+`},
+			"collide-other": {"type": "local", `+other+`}}}`)
+		return kms.LoadKMSFromConfig(map[string]interface{}(cfg))
+	}
+	byName := func(name string) kms.KMSProvider {
+		p, err := kms.GetKMSManager().GetKMSProviderByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	const onDemand = `"enableOnDemandCreate": true`
+	if err := load(onDemand, onDemand); err != nil {
+		t.Fatal(err)
+	}
+	global, other := byName("collide-global"), byName("collide-other")
+	onGlobal, onOther := wrap(t, global, "key-a"), wrap(t, other, "key-a")
+
+	const configured = `"keys": [{"key_id": "key-a", "key_material": "KEY_A"}]`
+	if err := load(onDemand, configured); err != nil {
+		t.Fatalf("a provider S3 doesn't use failed the reload: %v", err)
+	}
+	if byName("collide-other") != other {
+		t.Fatal("the provider configuring a generated key's name didn't keep its previous instance")
+	}
+	global = byName("collide-global")
+	if err := load(configured, onDemand); err == nil || !strings.Contains(err.Error(), "key-a") {
+		t.Fatalf("configuring a generated key's name on the global provider = %v, want an error naming key-a", err)
+	}
+	if kms.GetGlobalKMS() != global {
+		t.Fatal("a failed reload changed the global provider")
+	}
+	for p, resp := range map[kms.KMSProvider]*kms.GenerateDataKeyResponse{global: onGlobal, other: onOther} {
+		if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+			t.Fatal("a generated key doesn't unwrap after a failed reload")
+		}
+	}
+}
+
+func TestKeysGeneratedAfterAHandoverStayReadable(t *testing.T) {
+	old := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	if err := p.InheritKeys(old); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := wrap(t, old, "created-after-handover")
+	old.Close()
+	if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a key the replaced instance generated after the handover doesn't unwrap")
+	}
+
+	p.Close()
+	if n := len(p.generated.keys); n != 0 {
+		t.Fatalf("the last instance closing left %d generated keys", n)
+	}
+}
+
+func TestConfiguredKeysOnlyUnwrapWithInheritedKeys(t *testing.T) {
+	old := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	wrapped := []*kms.GenerateDataKeyResponse{wrap(t, old, ""), wrap(t, old, "bucket-key")}
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	if err := p.InheritKeys(old); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	for _, resp := range wrapped {
+		if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+			t.Fatalf("a data key wrapped under %s doesn't unwrap", resp.KeyID)
+		}
+	}
+	for _, keyID := range []string{wrapped[0].KeyID, "alias/seaweedfs-default", "bucket-key"} {
+		if _, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{KeyID: keyID, KeySpec: kms.KeySpecAES256}); !hasCode(err, kms.ErrCodeNotFoundException) {
+			t.Errorf("GenerateDataKey(%q) = %v, want NotFoundException", keyID, err)
+		}
+		if _, err := p.DescribeKey(context.Background(), &kms.DescribeKeyRequest{KeyID: keyID}); !hasCode(err, kms.ErrCodeNotFoundException) {
+			t.Errorf("DescribeKey(%q) = %v, want NotFoundException", keyID, err)
+		}
+	}
+
+	created, err := p.CreateKey("test", []string{"made"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, keyID := range []string{created.KeyID, "alias/made"} {
+		if resp := wrap(t, p, keyID); resp.KeyID != created.KeyID {
+			t.Errorf("%s wraps under %s, want the key the instance created", keyID, resp.KeyID)
+		}
+	}
+}
+
+func TestDroppingConfiguredKeysKeepsTheGeneratedDefault(t *testing.T) {
+	old := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}], "default_key_id": "a"}`)).(*LocalKMSProvider)
+	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	want := p.generated.defaultKeyID
+	if err := p.InheritKeys(old); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	resp := wrap(t, p, "")
+	if resp.KeyID != want {
+		t.Fatalf("a request naming no key gets %s, want the generated default %s", resp.KeyID, want)
+	}
+	if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a data key wrapped under the generated default doesn't unwrap")
+	}
+}
+
+func TestAnAliasNamesAConfiguredAndAGeneratedKeyAcrossReloads(t *testing.T) {
+	const configured = `{"keys": [{"key_id": "k", "key_material": "KEY_A", "aliases": ["seaweedfs-default"]}], "default_key_id": "k"}`
+	first := newProvider(t, jsonConfig(t, configured)).(*LocalKMSProvider)
+	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	generated := p.generated.defaultKeyID
+	if err := p.InheritKeys(first); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+
+	resp := wrap(t, p, "alias/seaweedfs-default")
+	if resp.KeyID != generated {
+		t.Fatalf("alias/seaweedfs-default names %s once the keys are dropped, want the generated default %s", resp.KeyID, generated)
+	}
+
+	again := newProvider(t, jsonConfig(t, configured)).(*LocalKMSProvider)
+	if err := again.InheritKeys(p); err != nil {
+		t.Fatalf("configuring the alias the generated default has = %v", err)
+	}
+	if got := wrap(t, again, "alias/seaweedfs-default").KeyID; got != "k" {
+		t.Fatalf("alias/seaweedfs-default names %s on the instance configuring it, want k", got)
+	}
+	if got := wrap(t, p, "alias/seaweedfs-default").KeyID; got != generated {
+		t.Fatalf("alias/seaweedfs-default names %s on the replaced instance, want the generated default %s", got, generated)
+	}
+	p.Close()
+	if got := unwrap(t, again, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a data key wrapped under the generated default doesn't unwrap")
+	}
+}
+
+func TestConfiguringAGeneratedKeysNameFailsTheHandover(t *testing.T) {
+	old := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	resp := wrap(t, old, "key-a")
+
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "key-a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	err := p.InheritKeys(old)
+	if err == nil || !strings.Contains(err.Error(), "key-a") {
+		t.Fatalf("InheritKeys = %v, want an error naming key-a", err)
+	}
+	if p.generated == old.generated {
+		t.Fatal("a failed handover shared the generated keys")
+	}
+	if got := unwrap(t, old, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a failed handover lost a key the replaced instance generated")
+	}
+	if err := p.InheritKeys(newProvider(t, jsonConfig(t, `{}`))); err != nil {
+		t.Fatalf("a handover after a failed one = %v", err)
+	}
+}
+
+func TestReplacedInstanceGeneratesNoKeyUnderAConfiguredName(t *testing.T) {
+	old := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "key-a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	if err := p.InheritKeys(old); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := old.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{KeyID: "key-a", KeySpec: kms.KeySpecAES256}); !hasCode(err, kms.ErrCodeKeyUnavailable) {
+		t.Fatalf("GenerateDataKey(key-a) on the replaced instance = %v, want KeyUnavailableException", err)
+	}
+	if resp := wrap(t, p, "key-a"); resp.KeyID != "key-a" {
+		t.Fatalf("key-a names %q", resp.KeyID)
+	}
+
+	p.Close()
+	resp := wrap(t, old, "key-a")
+	if got := unwrap(t, old, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a key generated once the configuring instance closed doesn't unwrap")
+	}
+}
+
+func TestSecondHandoverIsRefused(t *testing.T) {
+	first := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	second := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	if err := p.InheritKeys(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InheritKeys(second); err == nil {
+		t.Fatal("an instance shared the keys of a second instance")
+	}
+	if p.generated != first.generated {
+		t.Fatal("a refused handover dropped the keys shared by the first one")
 	}
 }
 
