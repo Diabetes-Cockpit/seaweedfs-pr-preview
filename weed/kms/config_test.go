@@ -596,6 +596,13 @@ func pendingRetirement(provider KMSProvider) bool {
 	return pending
 }
 
+func heldRetirement(provider KMSProvider) bool {
+	retiring.Lock()
+	defer retiring.Unlock()
+	r, pending := retiring.providers[provider]
+	return pending && r.timer == nil
+}
+
 func cancelRetirement(provider KMSProvider) {
 	retiring.Lock()
 	defer retiring.Unlock()
@@ -605,6 +612,139 @@ func cancelRetirement(provider KMSProvider) {
 		}
 		delete(retiring.providers, provider)
 	}
+}
+
+func TestGlobalProviderClosesOnlyRetirementsItHolds(t *testing.T) {
+	setReplacedProviderGrace(t, time.Hour)
+	defer SetGlobalKMSProvider(nil)
+	retired, given := newCloseTracker(), newCloseTracker()
+	defer cancelRetirement(retired)
+
+	SetGlobalKMSProvider(retired)
+	retireProvider(nil, "retired", retired)
+	if !heldRetirement(retired) {
+		t.Fatal("a provider retired while it's global isn't held")
+	}
+	SetGlobalKMSProvider(given)
+	if !pendingRetirement(retired) || heldRetirement(retired) {
+		t.Fatal("unsetting a held provider didn't start its retirement")
+	}
+	SetGlobalKMSProvider(retired)
+	if !heldRetirement(retired) {
+		t.Fatal("a retiring provider set again isn't held")
+	}
+	if pendingRetirement(given) {
+		t.Fatal("unsetting a provider the caller owns retired it")
+	}
+}
+
+func TestHeldProviderIsNotClosedByATimerThatFired(t *testing.T) {
+	setReplacedProviderGrace(t, time.Hour)
+	p := newCloseTracker()
+	defer cancelRetirement(p)
+	defer SetGlobalKMSProvider(nil)
+
+	retireProvider(nil, "p", p)
+	retiring.Lock()
+	fired := retiring.providers[p]
+	retiring.Unlock()
+	SetGlobalKMSProvider(p)
+	// A timer that fired just before the hold stopped it runs its callback after the hold.
+	fired.expire(p)
+
+	if p.isClosed() {
+		t.Fatal("a timer that fired before the provider was held closed it")
+	}
+	if !heldRetirement(p) {
+		t.Fatal("a timer that fired before the provider was held dropped its retirement")
+	}
+}
+
+func TestInitializedGlobalProviderClosesOnce(t *testing.T) {
+	setReplacedProviderGrace(t, 0)
+	var created []*closeCounter
+	RegisterProvider("init-test", func(util.Configuration) (KMSProvider, error) {
+		p := &closeCounter{KMSProvider: newCountingKMSProvider()}
+		created = append(created, p)
+		return p, nil
+	})
+	defer SetGlobalKMSProvider(nil)
+
+	if err := InitializeGlobalKMS(&KMSConfig{Provider: "init-test"}); err != nil {
+		t.Fatal(err)
+	}
+	owned := created[0]
+	SetGlobalKMSProvider(nil)
+	for deadline := time.Now().Add(5 * time.Second); owned.count() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the provider InitializeGlobalKMS created was never closed")
+		}
+	}
+	SetGlobalKMSProvider(owned)
+	SetGlobalKMSProvider(nil)
+	time.Sleep(50 * time.Millisecond)
+	if n := owned.count(); n != 1 {
+		t.Fatalf("the provider was closed %d times, want 1", n)
+	}
+}
+
+func TestReplacedInstanceSetAsGlobalStaysOpen(t *testing.T) {
+	setReplacedProviderGrace(t, 0)
+	var created []*closeTracker
+	RegisterProvider("explicit-test", func(util.Configuration) (KMSProvider, error) {
+		p := newCloseTracker()
+		created = append(created, p)
+		return p, nil
+	})
+	defer GetKMSManager().RemoveKMSProvider("explicit-p")
+	defer SetGlobalKMSProvider(nil)
+	config := &KMSConfig{Provider: "explicit-test"}
+
+	if err := GetKMSManager().AddKMSProvider("explicit-p", config); err != nil {
+		t.Fatal(err)
+	}
+	SetGlobalKMSProvider(created[0])
+	if err := GetKMSManager().AddKMSProvider("explicit-p", config); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if created[0].isClosed() {
+		t.Fatal("the manager closed the instance it replaced while it's the global provider")
+	}
+	SetGlobalKMSProvider(nil)
+	waitClosed(t, created[0])
+}
+
+func TestLoadReleasesARetiredGlobalProvider(t *testing.T) {
+	setReplacedProviderGrace(t, 0)
+	var created []*closeTracker
+	RegisterProvider("held-test", func(util.Configuration) (KMSProvider, error) {
+		p := newCloseTracker()
+		created = append(created, p)
+		return p, nil
+	})
+	config := map[string]interface{}{
+		"providers": map[string]interface{}{"held-p": map[string]interface{}{"type": "held-test", "cache_enabled": false}},
+	}
+	defer LoadKMSFromConfig(nil)
+
+	if err := LoadKMSFromConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	SetGlobalKMSProvider(created[0])
+	if err := GetKMSManager().RemoveKMSProvider("held-p"); err != nil {
+		t.Fatal(err)
+	}
+	if !heldRetirement(created[0]) {
+		t.Fatal("a provider removed while it's global isn't held")
+	}
+	if err := LoadKMSFromConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	if GetGlobalKMS() != created[1] {
+		t.Fatal("the load didn't make the manager's provider global again")
+	}
+	waitClosed(t, created[0])
 }
 
 type closeCounter struct {
@@ -624,6 +764,35 @@ func (c *closeCounter) count() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closes
+}
+
+func TestManagerCloseClearsAGlobalProviderItCloses(t *testing.T) {
+	setReplacedProviderGrace(t, 0)
+	defer SetGlobalKMSProvider(nil)
+	for _, removed := range []bool{false, true} {
+		provider := &closeCounter{KMSProvider: newCountingKMSProvider()}
+		mgr := &KMSManager{providers: map[string]KMSProvider{"p": provider}, bucketKMS: make(map[string]string)}
+		SetGlobalKMSProvider(provider)
+		if removed {
+			if err := mgr.RemoveKMSProvider("p"); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := mgr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if GetGlobalKMS() == provider {
+			t.Fatal("the global provider is one the manager closed")
+		}
+		// A caller that kept the provider can still set it.
+		SetGlobalKMSProvider(provider)
+		SetGlobalKMSProvider(nil)
+		time.Sleep(50 * time.Millisecond)
+		if n := provider.count(); n != 1 {
+			t.Fatalf("the provider was closed %d times, want 1", n)
+		}
+	}
 }
 
 func TestManagerCloseClosesRetiringProvidersOnce(t *testing.T) {
