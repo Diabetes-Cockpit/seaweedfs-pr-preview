@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -415,7 +416,7 @@ func (p *LocalKMSProvider) GenerateDataKey(ctx context.Context, req *kms.Generat
 	}
 
 	// Resolve the key
-	key, err := p.getKey(req.KeyID)
+	key, err := p.getOrCreateKey(req.KeyID)
 	if err != nil {
 		return nil, err
 	}
@@ -544,28 +545,32 @@ func (p *LocalKMSProvider) Close() error {
 	return nil
 }
 
-// getKey retrieves a key by ID, alias or ARN, creating it on-demand if it doesn't exist
+// getKey retrieves a key by ID, alias or ARN.
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
-	key, err := p.findKey(keyIdentifier)
-	if err == nil {
-		return key, nil
+	return p.findKey(keyIdentifier)
+}
+
+// getOrCreateKey is getKey that creates a missing key on demand if enabled. Only new data
+// keys create keys, as no other request can succeed with a key that didn't exist before it.
+func (p *LocalKMSProvider) getOrCreateKey(keyIdentifier string) (*LocalKey, error) {
+	key, err := p.getKey(keyIdentifier)
+	name := keyName(keyIdentifier)
+	var kmsErr *kms.KMSError
+	if !errors.As(err, &kmsErr) || kmsErr.Code != kms.ErrCodeNotFoundException ||
+		!p.enableOnDemandCreate || !p.isReasonableKeyIdentifier(name) {
+		return key, err
 	}
 
-	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
-	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
-		glog.V(1).Infof("Creating on-demand local KMS key: %s", keyIdentifier)
-		key, err := p.createOnDemandKey(keyIdentifier)
-		if err != nil {
-			return nil, &kms.KMSError{
-				Code:    kms.ErrCodeKMSInternalFailure,
-				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", keyIdentifier, err),
-				KeyID:   keyIdentifier,
-			}
+	glog.V(1).Infof("Creating on-demand local KMS key: %s", name)
+	key, err = p.createOnDemandKey(name)
+	if err != nil {
+		return nil, &kms.KMSError{
+			Code:    kms.ErrCodeKMSInternalFailure,
+			Message: fmt.Sprintf("Failed to create on-demand key %s: %v", name, err),
+			KeyID:   name,
 		}
-		return key, nil
 	}
-
-	return nil, err
+	return key, nil
 }
 
 // findKey resolves keyIdentifier to its key.
@@ -758,6 +763,10 @@ func (p *LocalKMSProvider) CreateKey(description string, aliases []string) (*Loc
 
 // CreateKeyWithID creates a key with a specific keyID, refusing one that's already taken.
 func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey, error) {
+	keyID, err := keyIDName("keyID", keyID)
+	if err != nil {
+		return nil, err
+	}
 	keyMaterial, err := randomKeyMaterial()
 	if err != nil {
 		return nil, err
@@ -772,23 +781,38 @@ func (p *LocalKMSProvider) addKey(key *LocalKey) (*LocalKey, error) {
 	return key, nil
 }
 
-// createOnDemandKey returns the key already stored under keyID rather than replacing it, as
-// two on-demand requests for a new key can race and the first may have wrapped a data key
-// already.
-func (p *LocalKMSProvider) createOnDemandKey(keyID string) (*LocalKey, error) {
+// createOnDemandKey creates a key for a name no key has yet. An alias gets a key with a
+// generated ID, as it would in AWS, rather than one whose ID is the alias.
+func (p *LocalKMSProvider) createOnDemandKey(name string) (*LocalKey, error) {
+	keyID, aliases := name, []string{}
+	if strings.HasPrefix(name, "alias/") {
+		var err error
+		if keyID, err = generateKeyID(); err != nil {
+			return nil, err
+		}
+		aliases = []string{name}
+	}
 	keyMaterial, err := randomKeyMaterial()
 	if err != nil {
 		return nil, err
 	}
-	key := newLocalKey(keyID, fmt.Sprintf("Auto-created local KMS key: %s", keyID), keyMaterial, kms.KeyOriginLocal, []string{})
+	return p.storeKey(name, newLocalKey(keyID, fmt.Sprintf("Auto-created local KMS key: %s", name), keyMaterial, kms.KeyOriginLocal, aliases))
+}
 
+// storeKey returns the key already stored under name rather than replacing it, as two
+// on-demand requests for a new name can race and the first may have wrapped a data key
+// already.
+func (p *LocalKMSProvider) storeKey(name string, key *LocalKey) (*LocalKey, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if existing := p.keys[keyID]; existing != nil {
-		kms.ClearSensitiveData(keyMaterial)
+
+	if existing := p.keys[name]; existing != nil {
+		kms.ClearSensitiveData(key.KeyMaterial)
 		return existing, nil
 	}
-	p.keys[keyID] = key
+	for _, n := range append([]string{key.KeyID}, key.Aliases...) {
+		p.keys[n] = key
+	}
 	return key, nil
 }
 
