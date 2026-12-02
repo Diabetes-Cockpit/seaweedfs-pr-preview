@@ -52,39 +52,17 @@ func (loader *ConfigLoader) LoadConfigurations() error {
 	return loader.load(settings)
 }
 
-func (loader *ConfigLoader) load(s *kmsSettings) error {
-	for _, name := range s.names {
-		if err := loader.loadSingleKMSProvider(name, s.providers[name]); err != nil {
-			glog.Errorf("Failed to load KMS provider %s: %v", name, err)
-			continue
-		}
-		glog.V(1).Infof("Loaded KMS provider: %s", name)
+func (loader *ConfigLoader) load(settings *kmsSettings) error {
+	if err := loader.manager.load(settings); err != nil {
+		return fmt.Errorf("failed to load KMS providers: %w", err)
 	}
-
-	if s.defaultProvider != "" {
-		if err := loader.manager.SetDefaultKMSProvider(s.defaultProvider); err != nil {
-			return fmt.Errorf("failed to set default KMS provider: %w", err)
-		}
-	}
-
-	// Initialize global KMS provider for backwards compatibility
-	if err := loader.initializeGlobalKMSProvider(s.defaultProvider); err != nil {
-		glog.Warningf("Failed to initialize global KMS provider: %v", err)
-	}
-
-	for bucket, name := range s.buckets {
-		if err := loader.manager.SetBucketKMSProvider(bucket, name); err != nil {
-			glog.Errorf("Failed to set KMS provider for bucket %s: %v", bucket, err)
-			continue
-		}
-		glog.V(2).Infof("Set KMS provider for bucket %s to %s", bucket, name)
-	}
-
 	glog.V(1).Infof("KMS configuration loaded successfully")
-	return nil
+	return loader.ValidateConfiguration()
 }
 
 type kmsSettings struct {
+	// providers holds each provider's entry as given, parsed when it's built, so an invalid
+	// one fails the load only if it's the default provider, like one that fails to build.
 	providers       map[string]interface{}
 	names           []string
 	defaultProvider string
@@ -220,50 +198,6 @@ func kmsProviderConfig(providerName string, raw interface{}) (*KMSConfig, error)
 	}, nil
 }
 
-// loadSingleKMSProvider loads a single KMS provider configuration
-func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config interface{}) error {
-	kmsConfig, err := kmsProviderConfig(providerName, config)
-	if err != nil {
-		return err
-	}
-
-	// Add the provider to the KMS manager
-	if err := loader.manager.AddKMSProvider(providerName, kmsConfig); err != nil {
-		return err
-	}
-
-	// Test the provider with a health check
-	if provider, err := loader.manager.GetKMSProviderByName(providerName); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := checkHealth(ctx, provider); err != nil {
-			glog.Warningf("KMS provider %s health check failed: %v", providerName, err)
-		}
-	}
-
-	return nil
-}
-
-// initializeGlobalKMSProvider initializes the global KMS provider for backwards compatibility
-func (loader *ConfigLoader) initializeGlobalKMSProvider(defaultProviderName string) error {
-	if defaultProviderName == "" {
-		glog.V(2).Infof("No KMS providers configured, skipping global KMS initialization")
-		return nil
-	}
-
-	// Get the provider from the manager
-	provider, err := loader.manager.GetKMSProviderByName(defaultProviderName)
-	if err != nil {
-		return fmt.Errorf("failed to get KMS provider %s: %w", defaultProviderName, err)
-	}
-
-	// Set as global KMS provider
-	SetGlobalKMSProvider(provider)
-	glog.V(1).Infof("Initialized global KMS provider: %s", defaultProviderName)
-
-	return nil
-}
-
 // ValidateConfiguration validates the KMS configuration
 func (loader *ConfigLoader) ValidateConfiguration() error {
 	providers := loader.manager.ListKMSProviders()
@@ -295,8 +229,12 @@ func (loader *ConfigLoader) ValidateConfiguration() error {
 	return nil
 }
 
-// LoadKMSFromConfig loads KMS configuration directly from parsed JSON data
+// LoadKMSFromConfig loads KMS configuration directly from parsed JSON data. A nil section,
+// which is what a missing or null one in the JSON gives, loads as empty and drops the providers.
 func LoadKMSFromConfig(kmsConfig interface{}) error {
+	if kmsConfig == nil {
+		kmsConfig = map[string]interface{}{}
+	}
 	kmsMap, ok := kmsConfig.(map[string]interface{})
 	if !ok {
 		return fmt.Errorf("invalid KMS configuration format")
@@ -307,8 +245,5 @@ func LoadKMSFromConfig(kmsConfig interface{}) error {
 		return err
 	}
 	loader := &ConfigLoader{manager: GetKMSManager()}
-	if err := loader.load(settings); err != nil {
-		return err
-	}
-	return loader.ValidateConfiguration()
+	return loader.load(settings)
 }
