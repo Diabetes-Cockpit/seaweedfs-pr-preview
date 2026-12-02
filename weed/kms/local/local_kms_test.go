@@ -104,6 +104,7 @@ func TestConfiguredKeysFromTOMLKeepTheirCase(t *testing.T) {
 	toml := `
 [kms.providers.local]
 type = "local"
+default_key_id = "alias/Customer-B"
 
 [[kms.providers.local.keys]]
 key_id = "Customer-A"
@@ -134,8 +135,43 @@ aliases = ["Customer-B"]
 		if err != nil || id != "Customer-A" {
 			t.Fatalf("%s: GetKeyID(Customer-A) = %q, %v", name, id, err)
 		}
-		if resp := wrap(t, p, "alias/Customer-B"); resp.KeyID != "Customer-B" {
-			t.Fatalf("%s: alias/Customer-B names %q, want Customer-B", name, resp.KeyID)
+		if resp := wrap(t, p, ""); resp.KeyID != "Customer-B" {
+			t.Fatalf("%s: default key is %q, want Customer-B", name, resp.KeyID)
+		}
+	}
+}
+
+func TestDefaultKeyIDNamesAnAliasAsRequestsDo(t *testing.T) {
+	keys := `"keys": [{"key_id": "k1", "key_material": "KEY_A", "aliases": ["customer-a"]}]`
+	p := newProvider(t, jsonConfig(t, `{"default_key_id": "alias/customer-a", `+keys+`}`))
+	if resp := wrap(t, p, ""); resp.KeyID != "k1" {
+		t.Fatalf("default key is %q, want k1", resp.KeyID)
+	}
+	if _, err := p.GetKeyID(context.Background(), "customer-a"); err == nil {
+		t.Fatal("a request resolved a bare alias")
+	}
+	if _, err := NewLocalKMSProvider(jsonConfig(t, `{"default_key_id": "customer-a", `+keys+`}`)); err == nil {
+		t.Fatal("default_key_id resolved a bare alias, which a request doesn't")
+	}
+}
+
+func TestDefaultKeyAnswersS3DefaultAlias(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"default_key_id": "b", "keys": [
+		{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "b", "key_material": "KEY_B"}]}`))
+	if resp := wrap(t, p, "alias/aws/s3"); resp.KeyID != "b" {
+		t.Fatalf("alias/aws/s3 names %q, want the default key b", resp.KeyID)
+	}
+
+	claimed := newProvider(t, jsonConfig(t, `{"default_key_id": "b", "keys": [
+		{"key_id": "a", "key_material": "KEY_A", "aliases": ["aws/s3"]}, {"key_id": "b", "key_material": "KEY_B"}]}`))
+	if resp := wrap(t, claimed, "alias/aws/s3"); resp.KeyID != "a" {
+		t.Fatalf("alias/aws/s3 names %q, want a, which lists it", resp.KeyID)
+	}
+
+	for _, cfg := range []string{`{}`, `{"enableOnDemandCreate": true}`} {
+		generated := newProvider(t, jsonConfig(t, cfg))
+		if got, want := wrap(t, generated, "alias/aws/s3").KeyID, wrap(t, generated, "").KeyID; got != want {
+			t.Errorf("%s: alias/aws/s3 names %q, want the generated default key %q", cfg, got, want)
 		}
 	}
 }
@@ -180,7 +216,7 @@ func TestConfigWithoutKeyLookupIsRejected(t *testing.T) {
 }
 
 func TestConfiguredKeysThroughKMSManager(t *testing.T) {
-	cfg := jsonConfig(t, `{"keys": [{"key_id": "customer-a", "key_material": "KEY_A"}]}`)
+	cfg := jsonConfig(t, `{"default_key_id": "customer-a", "keys": [{"key_id": "customer-a", "key_material": "KEY_A"}]}`)
 	manager := kms.GetKMSManager()
 	const name = "local-configured-keys-test"
 	if err := manager.AddKMSProvider(name, &kms.KMSConfig{Provider: "local", Config: cfg}); err != nil {
@@ -192,8 +228,8 @@ func TestConfiguredKeysThroughKMSManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp := wrap(t, p, "customer-a"); resp.KeyID != "customer-a" {
-		t.Fatalf("customer-a names %q", resp.KeyID)
+	if resp := wrap(t, p, ""); resp.KeyID != "customer-a" {
+		t.Fatalf("default key is %q, want customer-a", resp.KeyID)
 	}
 }
 
@@ -230,31 +266,37 @@ func TestConfiguredKeysLeaveNoGeneratedFallback(t *testing.T) {
 func TestInvalidKeyConfig(t *testing.T) {
 	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
 	cases := map[string]string{
-		"missing key_id":              `{"keys": [{"key_material": "KEY_A"}]}`,
-		"alias as key_id":             `{"keys": [{"key_id": "alias/a", "key_material": "KEY_A"}]}`,
-		"missing key_material":        `{"keys": [{"key_id": "a"}]}`,
-		"short key_material":          `{"keys": [{"key_id": "a", "key_material": "` + short + `"}]}`,
-		"64 characters, not hex":      `{"keys": [{"key_id": "a", "key_material": "` + strings.Repeat("g", 64) + `"}]}`,
-		"not base64":                  `{"keys": [{"key_id": "a", "key_material": "not a key"}]}`,
-		"duplicate key_id":            `{"keys": [{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "a", "key_material": "KEY_B"}]}`,
-		"alias of another key":        `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x"]}, {"key_id": "b", "key_material": "KEY_B", "aliases": ["alias/x"]}]}`,
-		"alias listed twice":          `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x", "alias/x"]}]}`,
-		"keys not a list":             `{"keys": {"a": "KEY_A"}}`,
-		"aliases not strings":         `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [1]}]}`,
-		"empty alias":                 `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [""]}]}`,
-		"blank alias":                 `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [" "]}]}`,
-		"alias with spaces":           `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x "]}]}`,
-		"blank key_id":                `{"keys": [{"key_id": "  ", "key_material": "KEY_A"}]}`,
-		"key_id with spaces":          `{"keys": [{"key_id": " a", "key_material": "KEY_A"}]}`,
-		"key_id not a string":         `{"keys": [{"key_id": 1, "key_material": "KEY_A"}]}`,
-		"material not a string":       `{"keys": [{"key_id": "a", "key_material": 1}]}`,
-		"on-demand with keys":         `{"enableOnDemandCreate": true, "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
-		"empty keys":                  `{"keys": []}`,
-		"material as key_id":          `{"keys": [{"key_id": "KEY_A"}]}`,
-		"material as key_id, newline": `{"keys": [{"key_id": "KEY_A\n", "key_material": "KEY_B"}]}`,
-		"material as key_id, twice":   `{"keys": [{"key_id": "KEY_A", "key_material": "KEY_B"}, {"key_id": "KEY_A", "key_material": "KEY_B"}]}`,
-		"material as alias, twice":    `{"keys": [{"key_id": "a", "key_material": "KEY_B", "aliases": ["KEY_A", "KEY_A"]}]}`,
-		"material as alias key_id":    `{"keys": [{"key_id": "alias/KEY_A", "key_material": "KEY_B"}]}`,
+		"missing key_id":               `{"keys": [{"key_material": "KEY_A"}]}`,
+		"alias as key_id":              `{"keys": [{"key_id": "alias/a", "key_material": "KEY_A"}]}`,
+		"missing key_material":         `{"keys": [{"key_id": "a"}]}`,
+		"short key_material":           `{"keys": [{"key_id": "a", "key_material": "` + short + `"}]}`,
+		"64 characters, not hex":       `{"keys": [{"key_id": "a", "key_material": "` + strings.Repeat("g", 64) + `"}]}`,
+		"not base64":                   `{"keys": [{"key_id": "a", "key_material": "not a key"}]}`,
+		"duplicate key_id":             `{"keys": [{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "a", "key_material": "KEY_B"}]}`,
+		"alias of another key":         `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x"]}, {"key_id": "b", "key_material": "KEY_B", "aliases": ["alias/x"]}]}`,
+		"alias listed twice":           `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x", "alias/x"]}]}`,
+		"unknown default_key_id":       `{"default_key_id": "b", "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
+		"keys not a list":              `{"keys": {"a": "KEY_A"}}`,
+		"aliases not strings":          `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [1]}]}`,
+		"empty alias":                  `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [""]}]}`,
+		"blank alias":                  `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": [" "]}]}`,
+		"alias with spaces":            `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["x "]}]}`,
+		"blank key_id":                 `{"keys": [{"key_id": "  ", "key_material": "KEY_A"}]}`,
+		"key_id with spaces":           `{"keys": [{"key_id": " a", "key_material": "KEY_A"}]}`,
+		"key_id not a string":          `{"keys": [{"key_id": 1, "key_material": "KEY_A"}]}`,
+		"material not a string":        `{"keys": [{"key_id": "a", "key_material": 1}]}`,
+		"on-demand with keys":          `{"enableOnDemandCreate": true, "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
+		"empty keys":                   `{"keys": []}`,
+		"default_key_id, no keys":      `{"enableOnDemandCreate": true, "default_key_id": "my-key"}`,
+		"default_key_id, empty keys":   `{"default_key_id": "my-key", "keys": []}`,
+		"material as key_id":           `{"keys": [{"key_id": "KEY_A"}]}`,
+		"material as key_id, newline":  `{"keys": [{"key_id": "KEY_A\n", "key_material": "KEY_B"}]}`,
+		"default_key_id not a string":  `{"default_key_id": 1, "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
+		"material as key_id, twice":    `{"keys": [{"key_id": "KEY_A", "key_material": "KEY_B"}, {"key_id": "KEY_A", "key_material": "KEY_B"}]}`,
+		"material as alias, twice":     `{"keys": [{"key_id": "a", "key_material": "KEY_B", "aliases": ["KEY_A", "KEY_A"]}]}`,
+		"material as alias key_id":     `{"keys": [{"key_id": "alias/KEY_A", "key_material": "KEY_B"}]}`,
+		"material as default_key_id":   `{"default_key_id": "KEY_A", "keys": [{"key_id": "a", "key_material": "KEY_B"}]}`,
+		"material as default, no keys": `{"default_key_id": "KEY_A"}`,
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
