@@ -17,6 +17,10 @@ type closeTracker struct {
 	closed bool
 }
 
+func newCloseTracker() *closeTracker {
+	return &closeTracker{KMSProvider: newCountingKMSProvider()}
+}
+
 func (c *closeTracker) Close() error {
 	c.closed = true
 	return nil
@@ -111,6 +115,73 @@ func TestAddKMSProviderDoesNotBlockLookups(t *testing.T) {
 	close(release)
 	if err := <-added; err != nil {
 		t.Fatalf("AddKMSProvider (slow): %v", err)
+	}
+}
+
+func TestSeveralProvidersNeedADefault(t *testing.T) {
+	created := map[string]*closeTracker{}
+	RegisterProvider("pick-test", func(c util.Configuration) (KMSProvider, error) {
+		p := newCloseTracker()
+		created[c.GetString("name")] = p
+		return p, nil
+	})
+	provider := func(name string) map[string]interface{} {
+		return map[string]interface{}{"type": "pick-test", "name": name, "cache_enabled": false}
+	}
+	both := map[string]interface{}{"pick-a": provider("pick-a"), "pick-b": provider("pick-b")}
+	defer SetGlobalKMSProvider(nil)
+	defer GetKMSManager().RemoveKMSProvider("pick-a")
+	defer GetKMSManager().RemoveKMSProvider("pick-b")
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"providers": map[string]interface{}{"pick-b": provider("pick-b")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if GetGlobalKMS() != created["pick-b"] || GetKMSManager().GetBucketKMSProvider("any") != "pick-b" {
+		t.Fatal("the only provider listed isn't the default one")
+	}
+	if err := LoadKMSFromConfig(map[string]interface{}{"providers": both}); err == nil {
+		t.Fatal("two providers without default_provider were accepted")
+	}
+	if created["pick-a"] != nil || GetGlobalKMS() != created["pick-b"] {
+		t.Fatal("a reload without default_provider changed the providers")
+	}
+	if err := LoadKMSFromConfig(map[string]interface{}{"default_provider": "pick-a", "providers": both}); err != nil {
+		t.Fatal(err)
+	}
+	if GetGlobalKMS() != created["pick-a"] {
+		t.Fatal("the global provider isn't default_provider")
+	}
+}
+
+func TestUnlistedDefaultProviderKeepsThePreviousProviders(t *testing.T) {
+	RegisterProvider("default-test", func(util.Configuration) (KMSProvider, error) {
+		return newCloseTracker(), nil
+	})
+	provider := map[string]interface{}{"type": "default-test", "cache_enabled": false}
+	defer SetGlobalKMSProvider(nil)
+	defer GetKMSManager().RemoveKMSProvider("default-old")
+	defer GetKMSManager().RemoveKMSProvider("default-new")
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"providers": map[string]interface{}{"default-old": provider},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := GetGlobalKMS()
+	err := LoadKMSFromConfig(map[string]interface{}{
+		"default_provider": "default-old",
+		"providers":        map[string]interface{}{"default-new": provider},
+	})
+	if err == nil {
+		t.Fatal("a default_provider that isn't listed under providers was accepted")
+	}
+	if _, err := GetKMSManager().GetKMSProviderByName("default-old"); err != nil {
+		t.Fatal("a reload with an unlisted default_provider dropped the previous provider")
+	}
+	if GetGlobalKMS() != previous {
+		t.Fatal("a reload with an unlisted default_provider changed the global provider")
 	}
 }
 

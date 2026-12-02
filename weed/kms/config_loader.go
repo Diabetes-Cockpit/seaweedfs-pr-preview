@@ -115,6 +115,19 @@ func parseKMSSettings(kmsConfig map[string]interface{}, providerName func(string
 	default:
 		return nil, fmt.Errorf("default_provider must be a string, got %T", defaultProvider)
 	}
+	if _, listed := s.providers[s.defaultProvider]; s.defaultProvider != "" && !listed {
+		return nil, fmt.Errorf("default KMS provider %s isn't listed under providers", s.defaultProvider)
+	}
+	// S3 encrypts and decrypts with the default provider alone, so it's never guessed: a
+	// guess could change on a reload or restart and leave the objects wrapped before unreadable.
+	switch {
+	case s.defaultProvider != "":
+	case len(s.names) == 1:
+		s.defaultProvider = s.names[0]
+	case len(s.names) > 1:
+		return nil, fmt.Errorf("default_provider is required when more than one KMS provider is listed")
+	}
+
 	buckets, err := section(kmsConfig, "buckets")
 	if err != nil {
 		return nil, err
@@ -233,14 +246,6 @@ func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config in
 
 // initializeGlobalKMSProvider initializes the global KMS provider for backwards compatibility
 func (loader *ConfigLoader) initializeGlobalKMSProvider(defaultProviderName string) error {
-	if defaultProviderName == "" {
-		// If no default provider, try to use the first available provider
-		providers := loader.manager.ListKMSProviders()
-		if len(providers) > 0 {
-			defaultProviderName = providers[0]
-		}
-	}
-
 	if defaultProviderName == "" {
 		glog.V(2).Infof("No KMS providers configured, skipping global KMS initialization")
 		return nil

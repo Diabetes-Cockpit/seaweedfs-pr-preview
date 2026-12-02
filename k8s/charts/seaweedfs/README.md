@@ -385,7 +385,8 @@ filer:
   apply without a restart. Other files in the Secret, such as an audit log config, still
   need one, and so do changes to the values the chart generates its own Secret from, such
   as `s3.credentials`.
-- Every reload also re-creates the KMS providers configured in the identities file. The
+- Every reload also re-creates the KMS providers configured in the identities file. S3
+  uses `default_provider`, which is required when more than one provider is listed. The
   `local` provider reads its `keys` list again, so objects encrypted under those keys stay
   readable. The keys it generates in memory are lost on a reload, as on a restart, so list
   every key that protects objects you need to keep.
