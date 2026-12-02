@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/kms"
@@ -375,7 +376,7 @@ func TestFailedLoadClearsLoadedKeys(t *testing.T) {
 	if err := p.loadConfig(jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "b", "key_material": "typo"}]}`)); err == nil {
 		t.Fatal("config accepted")
 	}
-	if len(p.keys) != 0 {
+	if !p.closed || len(p.keys) != 0 {
 		t.Fatalf("a failed load left %d keys in the provider", len(p.keys))
 	}
 }
@@ -388,6 +389,55 @@ func TestRefusedKeyIsCleared(t *testing.T) {
 	}
 	if !bytes.Equal(material, make([]byte, 32)) {
 		t.Fatal("the refused key's material wasn't cleared")
+	}
+}
+
+func TestKeyInUseKeepsMaterialAfterClose(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	key, err := p.getKey("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := p.CreateKey("test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdWithID, err := p.CreateKeyWithID("b", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+
+	if want, _ := hex.DecodeString(keyA); !bytes.Equal(key.KeyMaterial, want) {
+		t.Fatal("Close zeroed the material of a key a request still holds")
+	}
+	for name, k := range map[string]*LocalKey{"CreateKey": created, "CreateKeyWithID": createdWithID} {
+		if bytes.Equal(k.KeyMaterial, make([]byte, 32)) {
+			t.Errorf("Close zeroed the material of the key %s returned", name)
+		}
+	}
+}
+
+func TestClosedProviderCreatesNoKeys(t *testing.T) {
+	configured := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`)).(*LocalKMSProvider)
+	onDemand := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	configured.Close()
+	onDemand.Close()
+
+	for p, keyID := range map[kms.KMSProvider]string{configured: "a", onDemand: "on-demand"} {
+		_, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{KeyID: keyID, KeySpec: kms.KeySpecAES256})
+		if !hasCode(err, kms.ErrCodeKeyUnavailable) {
+			t.Errorf("GenerateDataKey(%q) after Close = %v, want KeyUnavailableException", keyID, err)
+		}
+	}
+	if _, err := onDemand.CreateKey("test", nil); !errors.Is(err, errProviderClosed) {
+		t.Errorf("CreateKey after Close = %v, want the provider closed error", err)
+	}
+	if _, err := onDemand.CreateKeyWithID("on-demand", "test"); !errors.Is(err, errProviderClosed) {
+		t.Errorf("CreateKeyWithID after Close = %v, want the provider closed error", err)
+	}
+	if n := len(onDemand.keys); n != 0 {
+		t.Errorf("closed provider holds %d keys", n)
 	}
 }
 
@@ -410,6 +460,49 @@ func TestCreateKeyKeepsConfiguredAliases(t *testing.T) {
 	}
 	if resp := wrap(t, p, "alias/a"); resp.KeyID != "customer-a" {
 		t.Fatalf("alias/a names %q, want customer-a", resp.KeyID)
+	}
+}
+
+func TestDataKeysWrappedDuringCloseStayReadable(t *testing.T) {
+	cfg := `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`
+	closing := newProvider(t, jsonConfig(t, cfg))
+
+	const wrapsBeforeClose = 64
+	ready := make(chan struct{})
+	var mu sync.Mutex
+	var wrapped []*kms.GenerateDataKeyResponse
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				resp, err := closing.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{
+					KeyID:             "a",
+					KeySpec:           kms.KeySpecAES256,
+					EncryptionContext: testContext,
+				})
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				wrapped = append(wrapped, resp)
+				if len(wrapped) == wrapsBeforeClose {
+					close(ready)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	<-ready
+	closing.Close()
+	wg.Wait()
+
+	reloaded := newProvider(t, jsonConfig(t, cfg))
+	for _, resp := range wrapped {
+		if got := unwrap(t, reloaded, resp); !bytes.Equal(got, resp.Plaintext) {
+			t.Fatal("a data key wrapped while the provider closed doesn't unwrap after a reload")
+		}
 	}
 }
 

@@ -29,6 +29,7 @@ type LocalKMSProvider struct {
 	keys                 map[string]*LocalKey
 	defaultKeyID         string
 	enableOnDemandCreate bool // Whether to create keys on-demand for missing key IDs
+	closed               bool
 }
 
 // LocalKey represents a key stored in the local KMS
@@ -43,6 +44,18 @@ type LocalKey struct {
 	CreatedAt   time.Time         `json:"createdAt"`
 	Aliases     []string          `json:"aliases"`
 	Metadata    map[string]string `json:"metadata"`
+}
+
+func (k *LocalKey) clone() *LocalKey {
+	c := *k
+	c.KeyMaterial = append([]byte(nil), k.KeyMaterial...)
+	return &c
+}
+
+func (k *LocalKey) withoutMaterial() *LocalKey {
+	c := *k
+	c.KeyMaterial = nil
+	return &c
 }
 
 const localARNPrefix = "arn:aws:kms:local:000000000000:"
@@ -185,7 +198,7 @@ func (p *LocalKMSProvider) loadConfig(config util.Configuration) (err error) {
 // setDefaultKey resolves default_key_id as a request's key is resolved, so it names a key the
 // way a bucket's default encryption would.
 func (p *LocalKMSProvider) setDefaultKey(defaultKeyID string) error {
-	key, err := p.findKey(defaultKeyID)
+	key, err := p.findKey(defaultKeyID, (*LocalKey).withoutMaterial)
 	if err != nil {
 		return fmt.Errorf("default_key_id is not a configured key ID or alias, which takes its alias/ prefix here as in requests")
 	}
@@ -370,6 +383,10 @@ func (p *LocalKMSProvider) registerKey(key *LocalKey) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return errProviderClosed
+	}
 	seen := make(map[string]bool, len(names))
 	for i, name := range names {
 		if p.keys[name] != nil || seen[name] {
@@ -414,12 +431,12 @@ func (p *LocalKMSProvider) GenerateDataKey(ctx context.Context, req *kms.Generat
 			KeyID:   req.KeyID,
 		}
 	}
-
 	// Resolve the key
 	key, err := p.getOrCreateKey(req.KeyID)
 	if err != nil {
 		return nil, err
 	}
+	defer kms.ClearSensitiveData(key.KeyMaterial)
 
 	if key.KeyState != kms.KeyStateEnabled {
 		return nil, &kms.KMSError{
@@ -481,6 +498,7 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 	if err != nil {
 		return nil, err
 	}
+	defer kms.ClearSensitiveData(key.KeyMaterial)
 
 	if key.KeyState != kms.KeyStateEnabled {
 		return nil, &kms.KMSError{
@@ -508,7 +526,7 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 
 // DescribeKey implements the KMSProvider interface
 func (p *LocalKMSProvider) DescribeKey(ctx context.Context, req *kms.DescribeKeyRequest) (*kms.DescribeKeyResponse, error) {
-	key, err := p.getKey(req.KeyID)
+	key, err := p.findKey(req.KeyID, (*LocalKey).withoutMaterial)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +543,7 @@ func (p *LocalKMSProvider) DescribeKey(ctx context.Context, req *kms.DescribeKey
 
 // GetKeyID implements the KMSProvider interface
 func (p *LocalKMSProvider) GetKeyID(ctx context.Context, keyIdentifier string) (string, error) {
-	key, err := p.getKey(keyIdentifier)
+	key, err := p.findKey(keyIdentifier, (*LocalKey).withoutMaterial)
 	if err != nil {
 		return "", err
 	}
@@ -542,12 +560,20 @@ func (p *LocalKMSProvider) Close() error {
 		kms.ClearSensitiveData(key.KeyMaterial)
 	}
 	p.keys = make(map[string]*LocalKey)
+	p.closed = true
 	return nil
 }
 
-// getKey retrieves a key by ID, alias or ARN.
+var errProviderClosed = &kms.KMSError{
+	Code:    kms.ErrCodeKeyUnavailable,
+	Message: "Local KMS provider is closed",
+}
+
+// getKey retrieves a key by ID, alias or ARN. It returns a copy whose material the caller
+// clears: a reload closes the provider while requests may still be using it, and Close
+// zeroing a shared key would have one of them wrap its data key under 32 zero bytes.
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
-	return p.findKey(keyIdentifier)
+	return p.findKey(keyIdentifier, (*LocalKey).clone)
 }
 
 // getOrCreateKey is getKey that creates a missing key on demand if enabled. Only new data
@@ -563,6 +589,9 @@ func (p *LocalKMSProvider) getOrCreateKey(keyIdentifier string) (*LocalKey, erro
 
 	glog.V(1).Infof("Creating on-demand local KMS key: %s", name)
 	key, err = p.createOnDemandKey(name)
+	if errors.As(err, &kmsErr) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, &kms.KMSError{
 			Code:    kms.ErrCodeKMSInternalFailure,
@@ -573,11 +602,15 @@ func (p *LocalKMSProvider) getOrCreateKey(keyIdentifier string) (*LocalKey, erro
 	return key, nil
 }
 
-// findKey resolves keyIdentifier to its key.
-func (p *LocalKMSProvider) findKey(keyIdentifier string) (*LocalKey, error) {
+// findKey resolves keyIdentifier to a copy of its key.
+func (p *LocalKMSProvider) findKey(keyIdentifier string, copyKey func(*LocalKey) *LocalKey) (*LocalKey, error) {
 	name := keyName(keyIdentifier)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+
+	if p.closed {
+		return nil, errProviderClosed
+	}
 
 	key := p.keys[name]
 	// A request naming no key gets the default key, and so does S3's default alias when no
@@ -586,7 +619,7 @@ func (p *LocalKMSProvider) findKey(keyIdentifier string) (*LocalKey, error) {
 		key = p.keys[p.defaultKeyID]
 	}
 	if key != nil {
-		return key, nil
+		return copyKey(key), nil
 	}
 
 	return nil, &kms.KMSError{
@@ -762,6 +795,7 @@ func (p *LocalKMSProvider) CreateKey(description string, aliases []string) (*Loc
 }
 
 // CreateKeyWithID creates a key with a specific keyID, refusing one that's already taken.
+// Like getKey, it returns a copy.
 func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey, error) {
 	keyID, err := keyIDName("keyID", keyID)
 	if err != nil {
@@ -775,10 +809,12 @@ func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey
 }
 
 func (p *LocalKMSProvider) addKey(key *LocalKey) (*LocalKey, error) {
+	created := key.clone()
 	if err := p.registerKey(key); err != nil {
+		kms.ClearSensitiveData(created.KeyMaterial)
 		return nil, err
 	}
-	return key, nil
+	return created, nil
 }
 
 // createOnDemandKey creates a key for a name no key has yet. An alias gets a key with a
@@ -801,19 +837,23 @@ func (p *LocalKMSProvider) createOnDemandKey(name string) (*LocalKey, error) {
 
 // storeKey returns the key already stored under name rather than replacing it, as two
 // on-demand requests for a new name can race and the first may have wrapped a data key
-// already.
+// already. It returns a copy.
 func (p *LocalKMSProvider) storeKey(name string, key *LocalKey) (*LocalKey, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.closed {
+		kms.ClearSensitiveData(key.KeyMaterial)
+		return nil, errProviderClosed
+	}
 	if existing := p.keys[name]; existing != nil {
 		kms.ClearSensitiveData(key.KeyMaterial)
-		return existing, nil
+		return existing.clone(), nil
 	}
 	for _, n := range append([]string{key.KeyID}, key.Aliases...) {
 		p.keys[n] = key
 	}
-	return key, nil
+	return key.clone(), nil
 }
 
 // marshalEncryptionContextDeterministic creates a deterministic byte representation of encryption context
