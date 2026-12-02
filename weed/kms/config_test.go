@@ -1,6 +1,7 @@
 package kms
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -201,4 +202,47 @@ func TestCacheSettings(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+}
+
+type stalledDescribe struct {
+	KMSProvider
+	started, release chan struct{}
+}
+
+func (s *stalledDescribe) DescribeKey(ctx context.Context, req *DescribeKeyRequest) (*DescribeKeyResponse, error) {
+	close(s.started)
+	<-s.release
+	return nil, &KMSError{Code: ErrCodeNotFoundException}
+}
+
+func TestHealthCheckDoesNotBlockChanges(t *testing.T) {
+	RegisterProvider("health-test", func(util.Configuration) (KMSProvider, error) {
+		return newCountingKMSProvider(), nil
+	})
+	stalled := &stalledDescribe{KMSProvider: newCountingKMSProvider(), started: make(chan struct{}), release: make(chan struct{})}
+	mgr := &KMSManager{
+		providers: map[string]KMSProvider{"remote": stalled},
+		configs:   make(map[string]*KMSConfig),
+		bucketKMS: make(map[string]string),
+	}
+
+	checked := make(chan struct{})
+	go func() {
+		mgr.GetKMSHealth(context.Background())
+		close(checked)
+	}()
+	<-stalled.started
+	added := make(chan error, 1)
+	go func() { added <- mgr.AddKMSProvider("other", &KMSConfig{Provider: "health-test"}) }()
+	select {
+	case err := <-added:
+		if err != nil {
+			t.Fatalf("AddKMSProvider: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a provider change waited for a health check")
+	}
+
+	close(stalled.release)
+	<-checked
 }
