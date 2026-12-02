@@ -239,6 +239,25 @@ key_material = "` + keyA + `"
 	}
 }
 
+func TestLookupsCreateNoKeys(t *testing.T) {
+	lost := wrap(t, newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)), "lost-key")
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	before := len(p.keys)
+
+	ctx := context.Background()
+	_, decryptErr := p.Decrypt(ctx, &kms.DecryptRequest{CiphertextBlob: lost.CiphertextBlob, EncryptionContext: testContext})
+	_, describeErr := p.DescribeKey(ctx, &kms.DescribeKeyRequest{KeyID: "unknown"})
+	_, keyIDErr := p.GetKeyID(ctx, "unknown")
+	for name, err := range map[string]error{"Decrypt": decryptErr, "DescribeKey": describeErr, "GetKeyID": keyIDErr} {
+		if !hasCode(err, kms.ErrCodeNotFoundException) {
+			t.Errorf("%s of an unknown key = %v, want NotFoundException", name, err)
+		}
+	}
+	if n := len(p.keys); n != before {
+		t.Errorf("lookups of unknown keys added %d keys", n-before)
+	}
+}
+
 type plainConfig struct{}
 
 func (plainConfig) GetString(string) string                  { return "" }
@@ -372,6 +391,18 @@ func TestRefusedKeyIsCleared(t *testing.T) {
 	}
 }
 
+func TestOnDemandKeyIsNotReplaced(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`)).(*LocalKMSProvider)
+	resp := wrap(t, p, "bucket-key")
+
+	if _, err := p.createOnDemandKey("bucket-key"); err != nil {
+		t.Fatal(err)
+	}
+	if got := unwrap(t, p, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("a second create replaced the key a data key was wrapped under")
+	}
+}
+
 func TestCreateKeyKeepsConfiguredAliases(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "customer-a", "key_material": "KEY_A", "aliases": ["a"]}]}`)).(*LocalKMSProvider)
 	if _, err := p.CreateKey("test", []string{"a"}); err == nil {
@@ -394,6 +425,28 @@ func TestCreateKeyWithIDRefusesTakenIDs(t *testing.T) {
 	}
 	if key, err := p.getKey("configured"); err != nil || key.Origin != kms.KeyOriginExternal {
 		t.Fatalf("CreateKeyWithID replaced a configured key: %v", err)
+	}
+}
+
+func TestCreateKeyWithIDRefusesBlankIDsAndAliases(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	for _, keyID := range []string{"", " ", "alias/x", "arn:aws:kms:local:000000000000:alias/x"} {
+		if _, err := p.CreateKeyWithID(keyID, "test"); err == nil {
+			t.Errorf("CreateKeyWithID took the key ID %q", keyID)
+		}
+	}
+}
+
+func TestOnDemandAliasGetsAGeneratedKeyID(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`))
+	for _, alias := range []string{"alias/bucket", "arn:aws:kms:local:000000000000:alias/bucket-arn"} {
+		resp := wrap(t, p, alias)
+		if strings.HasPrefix(resp.KeyID, "alias/") {
+			t.Fatalf("%s created a key whose ID is the alias %s", alias, resp.KeyID)
+		}
+		if got := wrap(t, p, keyName(alias)).KeyID; got != resp.KeyID {
+			t.Fatalf("%s names %s, want the key it created, %s", keyName(alias), got, resp.KeyID)
+		}
 	}
 }
 
