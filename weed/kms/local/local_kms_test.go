@@ -155,6 +155,33 @@ func TestDefaultKeyIDNamesAnAliasAsRequestsDo(t *testing.T) {
 	}
 }
 
+func TestKeyARNsResolve(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "customer-a", "key_material": "KEY_A", "aliases": ["a"]}]}`))
+	desc, err := p.DescribeKey(context.Background(), &kms.DescribeKeyRequest{KeyID: "customer-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, keyID := range []string{desc.ARN, "arn:aws:kms:local:000000000000:alias/a"} {
+		if resp := wrap(t, p, keyID); resp.KeyID != "customer-a" {
+			t.Errorf("GenerateDataKey(%q) used key %q, want customer-a", keyID, resp.KeyID)
+		}
+	}
+}
+
+func TestKeysConfiguredAsARNs(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"default_key_id": "arn:aws:kms:local:000000000000:key/a", "keys": [
+		{"key_id": "arn:aws:kms:local:000000000000:key/a", "key_material": "KEY_A", "aliases": ["arn:aws:kms:local:000000000000:alias/x"]}]}`))
+
+	for _, keyID := range []string{"", "a", "alias/x"} {
+		resp := wrap(t, p, keyID)
+		if resp.KeyID != "a" {
+			t.Fatalf("GenerateDataKey(%q) used key %q, want a", keyID, resp.KeyID)
+		}
+		unwrap(t, p, resp)
+	}
+}
+
 func TestDefaultKeyAnswersS3DefaultAlias(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{"default_key_id": "b", "keys": [
 		{"key_id": "a", "key_material": "KEY_A"}, {"key_id": "b", "key_material": "KEY_B"}]}`))
@@ -173,6 +200,17 @@ func TestDefaultKeyAnswersS3DefaultAlias(t *testing.T) {
 		if got, want := wrap(t, generated, "alias/aws/s3").KeyID, wrap(t, generated, "").KeyID; got != want {
 			t.Errorf("%s: alias/aws/s3 names %q, want the generated default key %q", cfg, got, want)
 		}
+	}
+}
+
+func TestEmptyKeyARNNamesNoKey(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"default_key_id": "a", "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`))
+	_, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{
+		KeyID:   "arn:aws:kms:local:000000000000:key/",
+		KeySpec: kms.KeySpecAES256,
+	})
+	if !hasCode(err, kms.ErrCodeNotFoundException) {
+		t.Fatalf("GenerateDataKey of an ARN with no key ID = %v, want NotFoundException", err)
 	}
 }
 
@@ -291,6 +329,8 @@ func TestInvalidKeyConfig(t *testing.T) {
 		"default_key_id, empty keys":   `{"default_key_id": "my-key", "keys": []}`,
 		"material as key_id":           `{"keys": [{"key_id": "KEY_A"}]}`,
 		"material as key_id, newline":  `{"keys": [{"key_id": "KEY_A\n", "key_material": "KEY_B"}]}`,
+		"key_id an empty ARN":          `{"keys": [{"key_id": "arn:aws:kms:local:000000000000:key/", "key_material": "KEY_A"}]}`,
+		"default_key_id an empty ARN":  `{"default_key_id": "arn:aws:kms:local:000000000000:key/", "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
 		"default_key_id not a string":  `{"default_key_id": 1, "keys": [{"key_id": "a", "key_material": "KEY_A"}]}`,
 		"material as key_id, twice":    `{"keys": [{"key_id": "KEY_A", "key_material": "KEY_B"}, {"key_id": "KEY_A", "key_material": "KEY_B"}]}`,
 		"material as alias, twice":     `{"keys": [{"key_id": "a", "key_material": "KEY_B", "aliases": ["KEY_A", "KEY_A"]}]}`,
@@ -371,7 +411,7 @@ func TestOnDemandKeyIsNotReplaced(t *testing.T) {
 
 func TestCreateKeyAliases(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
-	created, err := p.CreateKey("test", []string{"x"})
+	created, err := p.CreateKey("test", []string{"arn:aws:kms:local:000000000000:alias/x"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -57,6 +57,21 @@ func aliasName(alias string) string {
 	return "alias/" + alias
 }
 
+// keyName returns the name a key or alias ARN is stored under, as AWS KMS accepts either form.
+func keyName(keyIdentifier string) string {
+	rest, ok := strings.CutPrefix(keyIdentifier, localARNPrefix)
+	if !ok {
+		return keyIdentifier
+	}
+	if keyID, ok := strings.CutPrefix(rest, "key/"); ok {
+		return keyID
+	}
+	if strings.HasPrefix(rest, "alias/") {
+		return rest
+	}
+	return keyIdentifier
+}
+
 func newLocalKey(keyID, description string, material []byte, origin kms.KeyOrigin, aliases []string) *LocalKey {
 	return &LocalKey{
 		KeyID:       keyID,
@@ -251,7 +266,7 @@ func configuredKey(fields map[string]interface{}) (*LocalKey, error) {
 func aliasNames(aliases []string) ([]string, error) {
 	names := make([]string, len(aliases))
 	for i, alias := range aliases {
-		names[i] = aliasName(alias)
+		names[i] = aliasName(keyName(alias))
 		if err := checkName(fmt.Sprintf("aliases[%d]", i), strings.TrimPrefix(names[i], "alias/")); err != nil {
 			return nil, err
 		}
@@ -260,6 +275,7 @@ func aliasNames(aliases []string) ([]string, error) {
 }
 
 func keyIDName(field, keyID string) (string, error) {
+	keyID = keyName(keyID)
 	if err := checkName(field, keyID); err != nil {
 		return "", err
 	}
@@ -528,7 +544,7 @@ func (p *LocalKMSProvider) Close() error {
 	return nil
 }
 
-// getKey retrieves a key by ID or alias, creating it on-demand if it doesn't exist
+// getKey retrieves a key by ID, alias or ARN, creating it on-demand if it doesn't exist
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 	key, err := p.findKey(keyIdentifier)
 	if err == nil {
@@ -554,13 +570,14 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 
 // findKey resolves keyIdentifier to its key.
 func (p *LocalKMSProvider) findKey(keyIdentifier string) (*LocalKey, error) {
+	name := keyName(keyIdentifier)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	key := p.keys[keyIdentifier]
+	key := p.keys[name]
 	// A request naming no key gets the default key, and so does S3's default alias when no
-	// key lists it.
-	if key == nil && (keyIdentifier == "" || keyIdentifier == s3_constants.SSEKMSDefaultKeyID) {
+	// key lists it. An ARN with an empty key ID also names "", but it names no key.
+	if key == nil && (keyIdentifier == "" || name == s3_constants.SSEKMSDefaultKeyID) {
 		key = p.keys[p.defaultKeyID]
 	}
 	if key != nil {
