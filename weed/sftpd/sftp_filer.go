@@ -108,6 +108,12 @@ func (fs *SftpServer) withTimeoutContext(fn func(ctx context.Context) error) err
 // ==================== Command Dispatcher ====================
 
 func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
+	if r.Method == "Symlink" || r.Method == "Link" {
+		// Answer before resolving paths: for Symlink, Filepath is the raw link
+		// target. OP_UNSUPPORTED lets clients fall back.
+		glog.V(1).Infof("Dispatch: unsupported %s %s -> %s", r.Method, r.Filepath, r.Target)
+		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
+	}
 	absPath, err := fs.toAbsolutePath(r.Filepath)
 	if err != nil {
 		return err
@@ -134,7 +140,7 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 		}
 		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
 	default:
-		return fmt.Errorf("unsupported: %s", r.Method)
+		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
 	}
 }
 
@@ -152,7 +158,15 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewSeaweedFileReaderAt(fs, entry), nil
+	// A folder has no content to read; without this a download of one would
+	// silently produce an empty file.
+	if entry.IsDirectory {
+		return nil, fmt.Errorf("%s is a directory", r.Filepath)
+	}
+	if entry.Attributes.GetSymlinkTarget() != "" {
+		return nil, fmt.Errorf("%s is a symlink: %w", r.Filepath, sftp.ErrSSHFxOpUnsupported)
+	}
+	return fs.newFileReaderAt(r.Context(), absPath, entry)
 }
 
 func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
@@ -167,17 +181,30 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	if err := fs.requireParentDir(absPath); err != nil {
 		return nil, err
 	}
-	if _, err := fs.checkWritable(absPath); err != nil {
+	flags := r.Pflags()
+	exclusive := flags.Creat && flags.Excl
+	if existing, err := fs.checkWritable(absPath); err != nil {
 		return nil, err
+	} else if existing == nil && !flags.Creat {
+		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: os.ErrNotExist}
 	}
 	// Create a temporary file to buffer writes
 	tmpFile, err := os.CreateTemp("", "sftp-upload-*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
+	// Take the name at open, so a concurrent exclusive create fails.
+	if exclusive {
+		if err := fs.createEmptyFile(absPath, r.Filepath); err != nil {
+			tmpFile.Close()
+			os.Remove(tmpFile.Name())
+			return nil, err
+		}
+	}
 	// Without O_TRUNC the client writes into the existing file, so start from its current bytes.
-	if !r.Pflags().Trunc {
-		if err := fs.copyExistingContent(absPath, tmpFile); err != nil {
+	var existing *filer_pb.Entry
+	if !flags.Trunc && !exclusive {
+		if existing, err = fs.copyExistingContent(absPath, tmpFile); err != nil {
 			tmpFile.Close()
 			os.Remove(tmpFile.Name())
 			return nil, err
@@ -194,8 +221,46 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		gid:         fs.user.Gid,
 		offset:      0,
 	}
+	if flags.Append {
+		w.append, w.appendFrom = true, int64(filer.FileSize(existing))
+	}
+	// Copied bytes are uploaded again only once the handle changes them. A
+	// read-write open reads them, so whether it may read is decided on the
+	// entry they came from. Without read permission it still writes.
+	if existing != nil {
+		w.skipUploadIfUnchanged = true
+		if flags.Read {
+			w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+		}
+	}
 	fs.trackUpload(w)
 	return w, nil
+}
+
+// createEmptyFile fails with os.ErrExist when the name is taken.
+func (fs *SftpServer) createEmptyFile(absPath, clientPath string) error {
+	dir, name := util.FullPath(absPath).DirAndName()
+	now := time.Now().Unix()
+	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+			Directory: dir,
+			Entry: &filer_pb.Entry{
+				Name: name,
+				Attributes: &filer_pb.FuseAttributes{
+					Mtime:    now,
+					Crtime:   now,
+					FileMode: 0644,
+					Uid:      fs.user.Uid,
+					Gid:      fs.user.Gid,
+				},
+			},
+			OExcl: true,
+		})
+	})
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		return &os.PathError{Op: "open", Path: clientPath, Err: os.ErrExist}
+	}
+	return err
 }
 
 // checkWritable refuses an upload onto a directory, which the filer would
@@ -215,18 +280,20 @@ func (fs *SftpServer) checkWritable(absPath string) (*filer_pb.Entry, error) {
 	return entry, fs.checkEntryProtected(absPath, entry)
 }
 
-func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {
+// copyExistingContent writes the file's content to dst and returns the entry
+// it copied, or nil when there is no file.
+func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(absPath)
 	if err == os.ErrNotExist {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entry.IsDirectory {
-		return nil
+		return nil, nil
 	}
-	return fs.writeContent(context.Background(), absPath, entry, dst)
+	return entry, fs.writeContent(context.Background(), absPath, entry, dst)
 }
 
 // writeContent writes the file's whole logical content to dst: inline bytes,
@@ -483,7 +550,11 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 
 func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {
 	if flags.Permissions {
-		entry.Attributes.FileMode = uint32(attrs.FileMode())
+		// chmod sends only permission bits: keep the stored type bits, or a
+		// folder would turn into a file and the filer refuses the update.
+		const changeable = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+		stored := os.FileMode(entry.Attributes.FileMode)
+		entry.Attributes.FileMode = uint32(stored&^changeable | attrs.FileMode()&changeable)
 	}
 	if flags.UidGid {
 		entry.Attributes.Uid = uint32(attrs.UID)
@@ -505,6 +576,9 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 // ==================== Directory Operations ====================
 
 func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method != "List" && r.Method != "Stat" && r.Method != "Lstat" {
+		return nil, fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
+	}
 	absPath, err := fs.toAbsolutePath(r.Filepath)
 	if err != nil {
 		return nil, err
@@ -879,19 +953,11 @@ type EnhancedFileInfo struct {
 	gid uint32
 }
 
-// FileStat represents file statistics in a platform-independent way
-type FileStat struct {
-	Uid uint32
-	Gid uint32
-}
+// Uid and Gid implement sftp.FileInfoUidGid, so stat and listings report the
+// owner stored in the filer.
+func (fi *EnhancedFileInfo) Uid() uint32 { return fi.uid }
 
-func (fi *EnhancedFileInfo) Sys() interface{} {
-	return &FileStat{Uid: fi.uid, Gid: fi.gid}
-}
-
-func (fi *EnhancedFileInfo) Owner() (uid, gid int) {
-	return int(fi.uid), int(fi.gid)
-}
+func (fi *EnhancedFileInfo) Gid() uint32 { return fi.gid }
 
 func (fs *SftpServer) checkFilePermission(filepath string, permissions string) error {
 	return fs.CheckFilePermission(filepath, permissions)

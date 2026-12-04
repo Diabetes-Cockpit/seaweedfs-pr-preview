@@ -2,6 +2,7 @@
 package sftpd
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -60,6 +61,17 @@ type SeaweedSftpFileWriter struct {
 	offset      int64
 	closed      bool
 	setStats    []fileStat // attributes set while the upload buffered
+	// changed is set by every write and setstat; with
+	// skipUploadIfUnchanged, Close uploads only when it is set.
+	changed               bool
+	skipUploadIfUnchanged bool
+	// readErr, when set, is returned by every read: the user may write the
+	// file but not read it.
+	readErr error
+	// With APPEND, writes below appendFrom are refused. Offsets are kept:
+	// pkg/sftp may run pipelined writes in any order.
+	append     bool
+	appendFrom int64
 }
 
 type fileStat struct {
@@ -111,8 +123,10 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 		if err := w.tmpFile.Truncate(int64(attrs.Size)); err != nil {
 			return true, err
 		}
+		w.appendFrom = min(w.appendFrom, int64(attrs.Size))
 		flags.Size = false
 	}
+	w.changed = true // the upload on close applies it
 	w.setStats = append(w.setStats, fileStat{flags: flags, attrs: attrs})
 	return true, nil
 }
@@ -120,6 +134,7 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.changed = true
 	n, err := w.tmpFile.WriteAt(p, w.offset)
 	w.offset += int64(n)
 	return n, err
@@ -128,7 +143,22 @@ func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 func (w *SeaweedSftpFileWriter) WriteAt(p []byte, off int64) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.append && off < w.appendFrom {
+		return 0, fmt.Errorf("append to %s: write at offset %d is below the end of the file", w.req.Filepath, off)
+	}
+	w.changed = true
 	return w.tmpFile.WriteAt(p, off)
+}
+
+// ReadAt reads the file as written so far. Unless the open truncated it, that
+// starts as the file's existing content.
+func (w *SeaweedSftpFileWriter) ReadAt(p []byte, off int64) (int, error) {
+	if w.readErr != nil {
+		return 0, w.readErr
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.tmpFile.ReadAt(p, off)
 }
 
 func (w *SeaweedSftpFileWriter) Close() error {
@@ -139,6 +169,10 @@ func (w *SeaweedSftpFileWriter) Close() error {
 	w.closed = true
 	defer os.Remove(w.tmpFile.Name()) // Clean up temp file
 	defer w.tmpFile.Close()
+
+	if w.skipUploadIfUnchanged && !w.changed {
+		return nil
+	}
 
 	if _, err := w.tmpFile.Seek(0, io.SeekStart); err != nil {
 		return err
